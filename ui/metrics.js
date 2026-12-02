@@ -1,7 +1,9 @@
 const metrics = (() => {
     const byId = (id) => document.getElementById(id);
     const number = new Intl.NumberFormat('zh-CN');
+    const exactNumber = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 21 });
     const compactNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+    const exactDollars = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
     const dollars = new Intl.NumberFormat('zh-CN', {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
@@ -32,6 +34,11 @@ const metrics = (() => {
         repayCost: 'stats-repay',
         summaryCost: 'stats-summary',
     };
+    const ledgerNotes = {
+        included: '计入汇总',
+        unverified_same_id: '同 ID 代理账本原值，归属待核实，未计入汇总。',
+        incomplete_ledger: '缺少完整的原始账本，未计入汇总。',
+    };
     let currentThreshold = null;
     let thresholdFresh = false;
     let statsLoaded = false;
@@ -45,57 +52,63 @@ const metrics = (() => {
 
         const amount = Math.abs(value);
         if (amount >= 1e8) {
-            return '约 ' + compactNumber.format(amount / 1e8) + ' 亿';
+            return '约 ' + compactNumber.format(value / 1e8) + ' 亿';
         }
 
         if (amount >= 1e4) {
-            return '约 ' + compactNumber.format(amount / 1e4) + ' 万';
+            return '约 ' + compactNumber.format(value / 1e4) + ' 万';
         }
 
-        return number.format(amount);
+        return number.format(value);
     }
 
-    function showTokenEstimate(id, value) {
+    function showTokenEstimate(id, value, magnitudeOnly = false) {
         const element = byId(id);
-        element.textContent = readableTokens(value);
-        element.title = Number.isFinite(value) ? number.format(value) + ' tokens' : '';
+        const available = Number.isFinite(value);
+        const display = magnitudeOnly && available ? Math.abs(value) : value;
+        element.textContent = readableTokens(display);
+        element.title = available ? exactNumber.format(value) + ' tokens' : '';
+        byId(id + '-unit').hidden = !available;
+    }
+
+    function fieldCoverage(known, measured, label) {
+        if (measured === 0) {
+            return '';
+        }
+
+        return `${number.format(known)} / ${number.format(measured)} 条有${label}`;
     }
 
     function readableDollars(value) {
         const amount = Math.abs(value);
-        return amount > 0 && amount < 0.01 ? '不到 0.01' : '约 ' + dollars.format(amount);
+        if (amount === 0) {
+            return dollars.format(0);
+        }
+
+        return amount < 0.01 ? '不到 0.01' : '约 ' + dollars.format(amount);
     }
 
     function showApiEstimate(estimate, measuredCount) {
         const value = estimate?.usd;
         const available = Number.isFinite(value);
-        const label = value < 0 ? '按 API 单价估算多花' : '按 API 单价估算少花';
-        byId('stats-usd-label').textContent = available ? label : '按 API 单价折算';
-        byId('stats-usd').textContent = available ? readableDollars(value) : '—';
-        byId('stats-usd').dataset.state = value < 0 ? 'negative' : '';
+        let label = '按 API 单价折算';
+        if (available && value !== 0) {
+            label = value < 0 ? '按 API 单价估算多花' : '按 API 单价估算少花';
+        }
+
+        byId('stats-usd-label').textContent = label;
+        const amount = byId('stats-usd');
+        amount.textContent = available ? readableDollars(value) : '—';
+        amount.title = available ? exactDollars.format(value) + ' 美元' : '';
+        amount.dataset.state = value < 0 ? 'negative' : '';
         byId('stats-usd-unit').hidden = !available;
-        byId('stats-usd-note').textContent = available && estimate.sessionCount < measuredCount
-            ? `其中 ${estimate.sessionCount} / ${measuredCount} 条有价格估算。订阅账单另算。`
-            : '订阅账单另算。';
+        byId('stats-usd-note').textContent = fieldCoverage(estimate?.sessionCount ?? 0, measuredCount, '金额');
     }
 
     function showBar(id, value, maximum) {
         const meter = byId(id);
         meter.max = Math.max(1, maximum);
         meter.value = Number.isFinite(value) ? Math.max(0, value) : 0;
-    }
-
-    function showFoldActivity(activity) {
-        const description = byId('stats-folds');
-        const note = byId('stats-folds-note');
-        if (!activity) {
-            description.textContent = '—';
-            note.textContent = '正在等待代理统计。';
-            return;
-        }
-
-        description.textContent = `${number.format(activity.sessionCount)} 条 Codex 记录有折叠账本，共记录 ${number.format(activity.foldCount)} 次`;
-        note.textContent = '包含桌面端和 CLI。仅有保留折叠块的记录不计入，避免重复计入同一聊天继承的折叠。';
     }
 
     function shortChatId(id) {
@@ -145,28 +158,38 @@ const metrics = (() => {
             requestTime.textContent = '—';
         }
 
-        const { folds, tokensSaved, netSaved, savedUsd, ledgerSource } = chat;
+        const { folds, tokensSaved, netSaved, savedUsd, summaryStatus } = chat;
         row.querySelector('.chat-folds-label').textContent = folds?.retainedOnly ? '当前保留的折叠块' : '折叠次数';
         row.querySelector('.chat-folds').textContent = Number.isSafeInteger(folds?.count)
             ? number.format(folds.count) : '—';
         const context = row.querySelector('.chat-context');
         context.textContent = Number.isFinite(tokensSaved)
             ? readableTokens(tokensSaved) + ' tokens' : '—';
-        context.title = Number.isFinite(tokensSaved) ? number.format(tokensSaved) + ' tokens' : '';
+        context.title = Number.isFinite(tokensSaved) ? exactNumber.format(tokensSaved) + ' tokens' : '';
         const net = row.querySelector('.chat-net');
-        net.textContent = Number.isFinite(netSaved)
-            ? (netSaved < 0 ? '多用 ' : '少用 ') + readableTokens(netSaved) + ' tokens' : '—';
-        net.title = Number.isFinite(netSaved) ? number.format(netSaved) + ' tokens' : '';
+        if (!Number.isFinite(netSaved)) {
+            net.textContent = '—';
+        } else if (netSaved === 0) {
+            net.textContent = '0 tokens';
+        } else {
+            const direction = netSaved < 0 ? '多用 ' : '少用 ';
+            net.textContent = direction + readableTokens(Math.abs(netSaved)) + ' tokens';
+        }
+        net.title = Number.isFinite(netSaved) ? exactNumber.format(netSaved) + ' tokens' : '';
         const usd = row.querySelector('.chat-usd');
         if (!Number.isFinite(savedUsd)) {
             usd.textContent = '—';
+        } else if (savedUsd === 0) {
+            usd.textContent = readableDollars(savedUsd) + ' 美元';
         } else {
             const direction = savedUsd < 0 ? '多花' : '少花';
             const formatted = readableDollars(savedUsd);
             usd.textContent = direction + formatted + ' 美元';
         }
-        row.querySelector('.chat-ledger-note').textContent = ledgerSource === 'unverified_same_id'
-            ? '同 ID 代理账本原值，归属待核实，未纳入总计。' : '';
+        usd.title = Number.isFinite(savedUsd) ? exactDollars.format(savedUsd) + ' 美元' : '';
+        const ledgerNote = row.querySelector('.chat-ledger-note');
+        ledgerNote.dataset.state = summaryStatus;
+        ledgerNote.textContent = ledgerNotes[summaryStatus];
     }
 
     function showChatRows(page) {
@@ -222,46 +245,47 @@ const metrics = (() => {
         }
     }
 
-    function describeCoverage(stats) {
-        if (!stats) {
-            return '—';
-        }
-
-        const total = number.format(stats.desktopCount);
-        const measured = number.format(stats.measuredCount);
-        if (stats.measuredCount === 0) {
-            return `${total} 个聊天经过代理，暂无聊天纳入节省估算`;
-        }
-
-        const qualifier = stats.measuredCount < stats.desktopCount ? '只有 ' : '共 ';
-        return `${total} 个聊天经过代理，${qualifier}${measured} 个纳入节省估算`;
-    }
-
     function showStats(stats) {
-        for (const [key, id] of Object.entries(statsFields)) {
-            const value = stats?.totals?.[key];
-            byId(id).textContent = Number.isFinite(value) ? number.format(value) : '—';
+        const { apiEstimate, chats, foldedHistory, indexAvailable, measuredCount, totals } = stats;
+        setChats(chats, indexAvailable);
+        byId('stats-inclusion').textContent =
+            `计入 ${number.format(measuredCount)} / ${number.format(chats.length)} 条聊天`;
+        byId('stats-index-note').textContent = indexAvailable
+            ? '' : '本机索引暂不可用，汇总按短 ID 列出的聊天计算。';
+        byId('stats-folds').textContent = totals ? number.format(totals.foldCount) : '—';
+        byId('stats-folds-unit').hidden = !totals;
+        showTokenEstimate('stats-context', foldedHistory?.tokens);
+        byId('stats-context-note').textContent =
+            fieldCoverage(foldedHistory?.sessionCount ?? 0, measuredCount, '历史量');
+
+        const net = totals?.netSaved;
+        showTokenEstimate('stats-net', net, true);
+        let netLabel = '多轮净节省估算';
+        if (Number.isFinite(net) && net !== 0) {
+            netLabel = net < 0 ? '多轮估算多用' : '多轮估算少用';
         }
-        const totals = stats?.totals;
-        setChats(stats.chats, stats.indexAvailable);
-        showFoldActivity(stats?.foldActivity);
-        showTokenEstimate('stats-net', totals?.netSaved);
-        showApiEstimate(stats?.apiEstimate, stats?.measuredCount);
-        byId('stats-estimate-label').textContent = totals?.netSaved < 0 ? '多轮请求估算多用' : '多轮请求估算少用';
+
+        byId('stats-estimate-label').textContent = netLabel;
+        byId('stats-net').dataset.state = net < 0 ? 'negative' : '';
+        showApiEstimate(apiEstimate, measuredCount);
+
         const maximum = Math.max(totals?.grossSaved ?? 0, totals?.repayCost ?? 0, totals?.summaryCost ?? 0);
-        showBar('bar-gross', totals?.grossSaved, maximum);
-        showBar('bar-repay', totals?.repayCost, maximum);
-        showBar('bar-summary', totals?.summaryCost, maximum);
-        showBar('bar-coverage', stats?.measuredCount, stats?.desktopCount ?? 0);
-        byId('stats-net').dataset.state = totals?.netSaved < 0 ? 'negative' : '';
-        byId('stats-coverage').textContent = describeCoverage(stats);
+        for (const [key, id] of Object.entries(statsFields)) {
+            const value = totals?.[key];
+            byId(id).textContent = Number.isFinite(value) ? exactNumber.format(value) : '—';
+            showBar(id.replace('stats-', 'bar-'), value, maximum);
+        }
+
+        showBar('bar-coverage', measuredCount, stats.desktopCount);
+        byId('stats-coverage').textContent =
+            `${number.format(stats.desktopCount)} 个聊天经过代理，${number.format(measuredCount)} 个计入汇总`;
         const coverage = ['按转发日志中的原始聊天 ID 去重。'];
         if (stats.unlistedDesktopCount > 0) {
-            coverage.push('有 ' + number.format(stats.unlistedDesktopCount) + ' 个聊天未匹配本机索引。');
+            coverage.push(`有 ${number.format(stats.unlistedDesktopCount)} 个聊天未匹配本机索引，未计入。`);
         }
 
         if (stats.unresolvedDesktopCount > 0) {
-            coverage.push('另有 ' + number.format(stats.unresolvedDesktopCount) + ' 条代理记录无法核实归属，未计入。');
+            coverage.push(`有 ${number.format(stats.unresolvedDesktopCount)} 条代理记录无法核实归属，未计入。`);
         }
 
         byId('stats-coverage-note').textContent = coverage.join(' ');

@@ -45,7 +45,17 @@ test('savings use only measured Codex Desktop ledgers and retain a negative net'
         measured,
         { ...measured, clientHint: 'Claude Code', netSaved: 20000 },
         { ...measured, id: 'incomplete', hasLedger: false, netSaved: 30000 },
-        { ...measured, id: 'earlier', lastSeen: '2026-12-01T06:00:00.000Z', netSaved: 117, savedUsd: undefined },
+        {
+            ...measured,
+            id: 'earlier',
+            lastSeen: '2026-12-01T06:00:00.000Z',
+            grossSaved: 200.25,
+            repayCost: 50,
+            summaryCost: 33,
+            netSaved: 117.25,
+            savedUsd: undefined,
+            tokensSaved: 0,
+        },
     ];
 
     const result = summarizeDesktopSessions(sessions, new Map([
@@ -57,10 +67,13 @@ test('savings use only measured Codex Desktop ledgers and retain a negative net'
     assert.equal(result.desktopCount, 3);
     assert.equal(result.measuredCount, 2);
     assert.deepEqual(result.apiEstimate, { usd: -0.2, sessionCount: 1 });
-    assert.equal(result.totals.netSaved, -19600);
-    assert.equal(result.totals.grossSaved, 19900);
-    assert.equal(result.totals.repayCost, 58654);
-    assert.equal(result.totals.summaryCost, 680);
+    assert.deepEqual(result.foldedHistory, { tokens: 0, sessionCount: 1 });
+    const { grossSaved, netSaved, repayCost, summaryCost } = result.totals;
+    assert.equal(netSaved, -19599.75);
+    assert.equal(grossSaved, 10150.25);
+    assert.equal(repayCost, 29377);
+    assert.equal(summaryCost, 373);
+    assert.equal(grossSaved - repayCost - summaryCost, netSaved);
     assert.deepEqual(result.chats.find(({ id }) => id === 'measured'), {
         id: 'measured',
         title: null,
@@ -69,24 +82,68 @@ test('savings use only measured Codex Desktop ledgers and retain a negative net'
         netSaved: -19717,
         savedUsd: -0.2,
         tokensSaved: null,
-        ledgerSource: null,
+        summaryStatus: 'included',
     });
 });
 
-test('Codex fold totals count Desktop and CLI ledger entries without summing inherited blocks', () => {
-    const result = summarizeDesktopSessions([
-        { id: 'desktop', clientHint: 'Codex Desktop/0.171', foldCount: 4, blocks: 2 },
-        { clientHint: 'codex_cli_rs/0.171', blocks: 3 },
-        { clientHint: 'Codex Desktop/0.171', blocks: 2 },
-        { clientHint: 'Codex CLI/0.171', foldCount: 3, blocks: 1 },
-        { clientHint: 'Codex CLI/0.171', foldCount: 0, blocks: 0 },
-        { clientHint: 'Claude Code', foldCount: 900 },
-        { clientHint: 'Codex relay', foldCount: 80 },
-        { protocol: 'responses', blocks: 19 },
-    ], new Map([['desktop', 'desktop']]));
+test('API estimates cancel at proxy precision after chats reorder and preserve a four-decimal remainder', () => {
+    const ledger = {
+        clientHint: 'Codex Desktop/0.171',
+        hasLedger: true,
+        foldCount: 0,
+        grossSaved: 0,
+        netSaved: 0,
+        repayCost: 0,
+        summaryCost: 0,
+    };
+    const sessions = [
+        { ...ledger, id: FIRST_CHAT, lastSeen: 3000, savedUsd: 0.10 },
+        { ...ledger, id: SECOND_CHAT, lastSeen: 2000, savedUsd: 0.01 },
+        { ...ledger, id: UNINDEXED_CHAT, lastSeen: 1000, savedUsd: -0.11 },
+    ];
+    const evidence = new Map(sessions.map(({ id }) => [id, id]));
+    const index = new Map(sessions.map(({ id }) => [id, null]));
+    const reordered = [sessions[0], { ...sessions[1], lastSeen: 500 }, sessions[2]];
 
-    assert.equal(result.measuredCount, 0);
-    assert.deepEqual(result.foldActivity, { sessionCount: 2, foldCount: 7 });
+    const initial = summarizeDesktopSessions(sessions, evidence, index);
+    const updated = summarizeDesktopSessions(reordered, evidence, index);
+    assert.deepEqual(initial.chats.map(({ id }) => id), [FIRST_CHAT, SECOND_CHAT, UNINDEXED_CHAT]);
+    assert.deepEqual(updated.chats.map(({ id }) => id), [FIRST_CHAT, UNINDEXED_CHAT, SECOND_CHAT]);
+    assert.deepEqual(initial.apiEstimate, { usd: 0, sessionCount: 3 });
+    assert.deepEqual(updated.apiEstimate, initial.apiEstimate);
+
+    const revised = [reordered[0], reordered[1], { ...reordered[2], savedUsd: -0.1099 }];
+    const result = summarizeDesktopSessions(revised, evidence, index);
+    assert.deepEqual(result.apiEstimate, { usd: 0.0001, sessionCount: 3 });
+});
+
+test('fold totals require valid complete listed Desktop ledgers and preserve a recorded zero', () => {
+    const ledger = {
+        clientHint: 'Codex Desktop/0.171',
+        hasLedger: true,
+        foldCount: 0,
+        grossSaved: 0,
+        netSaved: 0,
+        repayCost: 0,
+        summaryCost: 0,
+    };
+    const index = new Map([['desktop', null], ['incomplete', null], ['invalid', null]]);
+    const result = summarizeDesktopSessions([
+        { ...ledger, id: 'desktop' },
+        { ...ledger, id: 'incomplete', hasLedger: false, foldCount: 4, tokensSaved: 50, savedUsd: 0.1 },
+        { ...ledger, id: 'invalid', foldCount: 2.5, blocks: 2 },
+        { ...ledger, id: 'cli', clientHint: 'Codex CLI/0.171', foldCount: 3, tokensSaved: 50, savedUsd: 0.1 },
+    ], new Map([...index.keys(), 'cli'].map((id) => [id, id])), index);
+
+    assert.equal(result.desktopCount, 3);
+    assert.equal(result.measuredCount, 1);
+    assert.deepEqual(result.totals, { grossSaved: 0, netSaved: 0, repayCost: 0, summaryCost: 0, foldCount: 0 });
+    assert.equal(result.foldedHistory, null);
+    assert.equal(result.apiEstimate, null);
+    assert.deepEqual(result.chats.map(({ summaryStatus }) => summaryStatus), [
+        'included', 'incomplete_ledger', 'incomplete_ledger',
+    ]);
+    assert.deepEqual(result.chats[2].folds, { count: 2, retainedOnly: true });
 });
 
 test('refresh reorders named chats and retains each original ledger exactly once', () => {
@@ -145,13 +202,14 @@ test('refresh reorders named chats and retains each original ledger exactly once
         tokensSaved: 0,
         netSaved: 0,
         savedUsd: 0,
-        ledgerSource: null,
+        summaryStatus: 'included',
     });
     assert.equal(updated.desktopCount, 2);
     assert.equal(updated.measuredCount, 2);
     assert.equal(updated.unlistedDesktopCount, 0);
     assert.equal(updated.totals.foldCount, 4);
     assert.equal(updated.totals.netSaved, 140);
+    assert.deepEqual(updated.foldedHistory, { tokens: 200, sessionCount: 2 });
     assert.deepEqual(updated.apiEstimate, { usd: 0.1, sessionCount: 2 });
     assert.deepEqual(updated.totals, initial.totals);
     assert.doesNotMatch(JSON.stringify(updated), /proxy (title|request) must stay private/);
@@ -207,16 +265,16 @@ test('confirmed chats retain conflicted same-ID values without counting them in 
     assert.equal(named.desktopCount, 4);
     assert.equal(named.unlistedDesktopCount, 1);
     assert.equal(named.unresolvedDesktopCount, 2);
-    assert.equal(named.measuredCount, 2);
+    assert.equal(named.measuredCount, 1);
     assert.deepEqual(named.totals, {
-        grossSaved: 400,
-        netSaved: 170,
-        repayCost: 100,
-        summaryCost: 20,
-        foldCount: 8,
+        grossSaved: 200,
+        netSaved: 140,
+        repayCost: 50,
+        summaryCost: 10,
+        foldCount: 4,
     });
-    assert.deepEqual(named.apiEstimate, { usd: 0.24, sessionCount: 2 });
-    assert.deepEqual(named.foldActivity, { sessionCount: 2, foldCount: 8 });
+    assert.deepEqual(named.foldedHistory, { tokens: 125, sessionCount: 1 });
+    assert.deepEqual(named.apiEstimate, { usd: 0.12, sessionCount: 1 });
     assert.deepEqual(named.chats.map(({ id }) => id), [SECOND_CHAT, FIRST_CHAT, ALIAS_ONLY_CHAT]);
     assert.deepEqual(named.chats[0], {
         id: SECOND_CHAT,
@@ -226,7 +284,7 @@ test('confirmed chats retain conflicted same-ID values without counting them in 
         tokensSaved: 125,
         netSaved: -1.75,
         savedUsd: -0.05,
-        ledgerSource: 'unverified_same_id',
+        summaryStatus: 'unverified_same_id',
     });
     assert.deepEqual(named.chats[2], {
         id: ALIAS_ONLY_CHAT,
@@ -236,13 +294,24 @@ test('confirmed chats retain conflicted same-ID values without counting them in 
         tokensSaved: null,
         netSaved: null,
         savedUsd: null,
-        ledgerSource: null,
+        summaryStatus: 'incomplete_ledger',
     });
     assert.equal(fallback.indexAvailable, false);
     assert.equal(fallback.unlistedDesktopCount, 0);
     assert.equal(fallback.chats.length, 4);
     assert.ok(fallback.chats.every(({ title }) => title === null));
-    assert.deepEqual(fallback.totals, named.totals);
+    assert.equal(fallback.measuredCount, 2);
+    assert.equal(fallback.totals.foldCount, 8);
+    assert.equal(fallback.totals.netSaved, 170);
+    assert.deepEqual(fallback.foldedHistory, { tokens: 250, sessionCount: 2 });
+    assert.deepEqual(fallback.apiEstimate, { usd: 0.24, sessionCount: 2 });
+
+    const unmatched = summarizeDesktopSessions(records, evidence, new Map());
+    assert.deepEqual(unmatched.chats, []);
+    assert.equal(unmatched.measuredCount, 0);
+    assert.equal(unmatched.totals, null);
+    assert.equal(unmatched.foldedHistory, null);
+    assert.equal(unmatched.apiEstimate, null);
     assert.deepEqual(summarizeDesktopSessions(records, new Map(), index).chats, []);
 });
 
@@ -395,8 +464,11 @@ test('statistics GET joins route evidence and local titles and can retry after a
         tokensSaved: 0,
         netSaved: null,
         savedUsd: null,
-        ledgerSource: null,
+        summaryStatus: 'incomplete_ledger',
     }]);
+    assert.equal(result.totals, null);
+    assert.equal(result.foldedHistory, null);
+    assert.equal(result.apiEstimate, null);
     assert.doesNotMatch(JSON.stringify(result), /request content|proxy title/);
     assert.deepEqual(calls, Array(2).fill({
         url: 'http://127.0.0.1:8787/__bili/sessions',
@@ -519,7 +591,7 @@ test('statistics GET distinguishes missing logs from empty logs and joins UUIDs 
         tokensSaved: 100,
         netSaved: 80,
         savedUsd: 0.12,
-        ledgerSource: null,
+        summaryStatus: 'included',
     }]);
     assert.deepEqual(result.totals, {
         grossSaved: 100,
@@ -528,6 +600,7 @@ test('statistics GET distinguishes missing logs from empty logs and joins UUIDs 
         summaryCost: 5,
         foldCount: 4,
     });
+    assert.deepEqual(result.foldedHistory, { tokens: 100, sessionCount: 1 });
     assert.deepEqual(result.apiEstimate, { usd: 0.12, sessionCount: 1 });
 });
 

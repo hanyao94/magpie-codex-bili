@@ -26,6 +26,34 @@
     };
 
     const text = (id) => document.getElementById(id)?.textContent?.trim();
+    function inspectSummary() {
+        const amount = (id) => document.getElementById(id)?.title;
+        const visibleText = (id) => {
+            const element = document.getElementById(id);
+            return element?.getClientRects().length ? element.textContent.trim() : undefined;
+        };
+
+        return {
+            headings: Array.from(document.querySelectorAll('main > section h2'), (heading) => heading.textContent),
+            inclusion: text('stats-inclusion'),
+            folds: text('stats-folds'),
+            history: text('stats-context'),
+            historyExact: amount('stats-context'),
+            historyCoverage: text('stats-context-note'),
+            net: text('stats-net'),
+            netExact: amount('stats-net'),
+            netLabel: visibleText('stats-estimate-label'),
+            usd: text('stats-usd'),
+            usdExact: amount('stats-usd'),
+            usdLabel: visibleText('stats-usd-label'),
+            usdCoverage: text('stats-usd-note'),
+            usdBilling: visibleText('stats-usd-billing-note'),
+            gross: text('stats-gross'),
+            repay: text('stats-repay'),
+            summary: text('stats-summary'),
+        };
+    }
+
     const chatNodes = new WeakMap();
     let nextChatNode = 0;
 
@@ -48,6 +76,7 @@
                 tokensSaved: value('.chat-context'),
                 netSaved: value('.chat-net'),
                 savedUsd: value('.chat-usd'),
+                status: row.querySelector('.chat-ledger-note').dataset.state,
                 ledgerNote: value('.chat-ledger-note'),
             };
         });
@@ -71,8 +100,7 @@
             url: location.href,
             documentId,
             route,
-            folds: text('stats-folds'),
-            net: text('stats-net'),
+            savings: inspectSummary(),
             savingsStatus: text('stats-status'),
             chats: inspectChats(),
             threshold,

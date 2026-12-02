@@ -129,32 +129,22 @@ h3 { font-size: .92rem; }
 
 .chat-title { min-width: 0; overflow-wrap: anywhere; font-size: .99rem; }
 .chat-request { color: var(--muted); font-size: .84rem; }
-.chat-ledger-note { color: var(--warn); }
+.chat-ledger-note[data-state="included"] { color: var(--good); }
+.chat-ledger-note[data-state="unverified_same_id"],
+.chat-ledger-note[data-state="incomplete_ledger"] { color: var(--warn); }
 
-.session-stats dd {
+.session-stats dd, .summary-stats dd {
     margin-top: 3px;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
 }
-.fold-summary {
-    margin-bottom: 14px;
-    padding: 10px 13px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--surface);
-}
-.fold-summary strong { font-variant-numeric: tabular-nums; }
-.fold-summary .hint { margin-top: 3px; }
 
-.estimate {
-    padding: 12px 14px;
-    border-left: 3px solid var(--border);
-    background: var(--surface);
-}
-.estimates { margin-bottom: 12px; }
-.estimate strong { font-size: 1.45rem; font-variant-numeric: tabular-nums; }
-.estimate strong[data-state="negative"] { color: var(--warn); }
-.estimate span { color: var(--muted); font-size: .87rem; }
+.health.summary-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.summary-stats strong { font-size: clamp(1.15rem, 3vw, 1.45rem); }
+.summary-stats strong[data-state="negative"] { color: var(--warn); }
+.summary-stats span { color: var(--muted); font-size: .87rem; }
+.summary-stats dd.hint { font-size: .79rem; font-weight: 400; }
+.summary-details .charts { margin-top: 9px; }
 
 .charts {
     display: grid;
@@ -310,5 +300,5 @@ summary { width: fit-content; cursor: pointer; }
     main { width: calc(100% - 24px); margin: 20px auto; }
     .panel { padding: 14px; }
     .charts { grid-template-columns: 1fr; }
-    .session-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .session-stats, .health.summary-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

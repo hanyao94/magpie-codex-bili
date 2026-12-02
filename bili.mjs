@@ -4,6 +4,7 @@ import { normalizeCodexId, readCodexRouteEvidence } from './proxy-history.mjs';
 const BILI_ORIGIN = 'http://127.0.0.1:8787';
 const DEFAULT_GROWTH_TOKENS = 50_000;
 const MAX_GROWTH_TOKENS = 1_000_000;
+const USD_LEDGER_SCALE = 10_000;
 const LEDGER_FIELDS = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
 
 class BiliError extends Error {
@@ -22,7 +23,10 @@ function isThreshold(value) {
 }
 
 function isLedger(session) {
-    return session?.hasLedger === true && LEDGER_FIELDS.every((key) => Number.isFinite(session[key]));
+    return session?.hasLedger === true
+        && Number.isSafeInteger(session.foldCount)
+        && session.foldCount >= 0
+        && LEDGER_FIELDS.every((key) => Number.isFinite(session[key]));
 }
 
 function isDesktop(session) {
@@ -44,29 +48,6 @@ function sessionFolds(session) {
         count: Number.isSafeInteger(retained) && retained >= 0 ? retained : null,
         retainedOnly: true,
     };
-}
-
-function countCodexFolds(sessions) {
-    let sessionCount = 0;
-    let foldCount = 0;
-
-    for (const session of sessions) {
-        if (typeof session?.clientHint !== 'string'
-            || !/^(?:(?:codex desktop|codex cli|codex_cli_rs|codex_exec)(?:\/|\s|$)|codex(?:\/|$))/i
-                .test(session.clientHint)) {
-            continue;
-        }
-
-        // Retained blocks may have been inherited from another proxy record.
-        if (!Number.isSafeInteger(session.foldCount) || session.foldCount <= 0) {
-            continue;
-        }
-
-        sessionCount += 1;
-        foldCount += session.foldCount;
-    }
-
-    return { sessionCount, foldCount };
 }
 
 function groupDesktopSessions(desktop, routeEvidence) {
@@ -109,6 +90,13 @@ function groupDesktopSessions(desktop, routeEvidence) {
 function projectDesktopChat(group, index) {
     const session = group.primary ?? group.unverified;
     const measured = isLedger(session);
+    let summaryStatus = 'incomplete_ledger';
+    if (group.unverified) {
+        summaryStatus = 'unverified_same_id';
+    } else if (measured) {
+        summaryStatus = 'included';
+    }
+
     return {
         id: group.id,
         title: index?.get(group.id) ?? null,
@@ -117,7 +105,7 @@ function projectDesktopChat(group, index) {
         tokensSaved: Number.isFinite(session?.tokensSaved) ? session.tokensSaved : null,
         netSaved: measured ? session.netSaved : null,
         savedUsd: measured && Number.isFinite(session.savedUsd) ? session.savedUsd : null,
-        ledgerSource: group.unverified ? 'unverified_same_id' : null,
+        summaryStatus,
     };
 }
 
@@ -128,14 +116,24 @@ export function summarizeDesktopSessions(sessions, routeEvidence, index = null) 
 
     const desktop = sessions.filter(isDesktop);
     const { groups, unresolved } = groupDesktopSessions(desktop, routeEvidence);
-    const primary = groups.map(({ primary }) => primary).filter(Boolean);
-    const measured = primary.filter(isLedger);
-    const priced = measured.filter((session) => Number.isFinite(session.savedUsd));
-    const sum = (key) => Math.round(measured.reduce((total, session) => total + session[key], 0));
-    const chats = groups
+    const listed = groups
         .filter(({ id }) => index === null || index.has(id))
-        .sort((a, b) => (b.lastSeen ?? -Infinity) - (a.lastSeen ?? -Infinity) || a.id.localeCompare(b.id))
-        .map((group) => projectDesktopChat(group, index));
+        .sort((a, b) => (b.lastSeen ?? -Infinity) - (a.lastSeen ?? -Infinity) || a.id.localeCompare(b.id));
+    const chats = [];
+    const measured = [];
+    for (const group of listed) {
+        const chat = projectDesktopChat(group, index);
+        chats.push(chat);
+        if (chat.summaryStatus === 'included') {
+            measured.push(group.primary);
+        }
+    }
+
+    const history = measured.filter(({ tokensSaved }) => Number.isFinite(tokensSaved));
+    const priced = measured.filter(({ savedUsd }) => Number.isFinite(savedUsd));
+    const sum = (ledgers, key) => ledgers.reduce((total, ledger) => total + ledger[key], 0);
+    // The proxy reports each API estimate to four decimal places.
+    const usdUnits = priced.reduce((total, { savedUsd }) => total + Math.round(savedUsd * USD_LEDGER_SCALE), 0);
 
     return {
         desktopCount: groups.length,
@@ -143,12 +141,17 @@ export function summarizeDesktopSessions(sessions, routeEvidence, index = null) 
         unlistedDesktopCount: groups.length - chats.length,
         indexAvailable: index !== null,
         measuredCount: measured.length,
-        foldActivity: countCodexFolds([...primary, ...sessions.filter((session) => !isDesktop(session))]),
+        totals: measured.length > 0
+            ? Object.fromEntries(LEDGER_FIELDS.map((key) => [key, sum(measured, key)]))
+            : null,
+        foldedHistory: history.length > 0 ? {
+            tokens: sum(history, 'tokensSaved'),
+            sessionCount: history.length,
+        } : null,
         apiEstimate: priced.length > 0 ? {
-            usd: priced.reduce((total, session) => total + session.savedUsd, 0),
+            usd: usdUnits / USD_LEDGER_SCALE,
             sessionCount: priced.length,
         } : null,
-        totals: measured.length > 0 ? Object.fromEntries(LEDGER_FIELDS.map((key) => [key, sum(key)])) : null,
         chats,
     };
 }

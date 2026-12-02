@@ -102,7 +102,8 @@ function checkChats(chats, firstFolds, latestSecond, hasConflict) {
         tokensSaved: '125 tokens',
         netSaved: '少用 140 tokens',
         savedUsd: '少花约 0.12 美元',
-        ledgerNote: '',
+        status: 'included',
+        ledgerNote: '计入汇总',
     });
     assert.deepEqual(second, {
         node: second.node,
@@ -113,8 +114,34 @@ function checkChats(chats, firstFolds, latestSecond, hasConflict) {
         tokensSaved: '500 tokens',
         netSaved: '多用 275 tokens',
         savedUsd: '多花约 0.05 美元',
-        ledgerNote: hasConflict ? '同 ID 代理账本原值，归属待核实，未纳入总计。' : '',
+        status: hasConflict ? 'unverified_same_id' : 'included',
+        ledgerNote: hasConflict ? '同 ID 代理账本原值，归属待核实，未计入汇总。' : '计入汇总',
     });
+}
+
+function checkTwoChatSummary(panel, firstFolds, hasConflict) {
+    const count = hasConflict ? 1 : 2;
+    const coverage = count + ' / ' + count;
+    assert.deepEqual(panel.savings, {
+        headings: ['汇总', '聊天明细', '当前线路', '折叠提醒阈值'],
+        inclusion: '计入 ' + count + ' / 2 条聊天',
+        folds: String(firstFolds + (hasConflict ? 0 : 12)),
+        history: hasConflict ? '125' : '625',
+        historyExact: hasConflict ? '125 tokens' : '625 tokens',
+        historyCoverage: coverage + ' 条有历史量',
+        net: hasConflict ? '140' : '135',
+        netExact: hasConflict ? '140 tokens' : '-135 tokens',
+        netLabel: hasConflict ? '多轮估算少用' : '多轮估算多用',
+        usd: hasConflict ? '约 0.12' : '约 0.07',
+        usdExact: hasConflict ? '0.12 美元' : '0.07 美元',
+        usdLabel: '按 API 单价估算少花',
+        usdCoverage: coverage + ' 条有金额',
+        usdBilling: '订阅账单另算。',
+        gross: hasConflict ? '200' : '300',
+        repay: hasConflict ? '50' : '400',
+        summary: hasConflict ? '10' : '35',
+    });
+    assert.equal(panel.chats.filter(({ status }) => status === 'included').length, count);
 }
 
 async function fakeFetch(address, options) {
@@ -159,6 +186,7 @@ async function fakeFetch(address, options) {
             second,
             { ...first, id: firstAlias, lastSeen: firstLastSeen, foldCount: 99 },
             { ...second, id: secondAlias, lastSeen: secondLastSeen, foldCount: 88 },
+            { ...first, id: 'cli-record', clientHint: 'Codex CLI/0.171', foldCount: 66 },
             ...additionalSessions,
         ] });
     }
@@ -388,8 +416,15 @@ async function exerciseManyChats(page, originalIndex) {
         const count = sequence === 3 ? 0 : 1;
         const amount = sequence === 5 ? 0.001 : sequence === 6 ? -0.001 : 0;
         additionalSessions.push({
-            ...entry, hasLedger: true, foldCount: count, tokensSaved: count * 100,
-            grossSaved: count * 100, netSaved: count * 100, repayCost: 0, summaryCost: 0, savedUsd: amount,
+            ...entry,
+            hasLedger: true,
+            foldCount: count,
+            grossSaved: count * 100,
+            netSaved: count * 100,
+            repayCost: 0,
+            summaryCost: 0,
+            tokensSaved: sequence === 7 ? undefined : count * 100,
+            savedUsd: sequence === 8 ? undefined : amount,
         });
     }
 
@@ -403,7 +438,16 @@ async function exerciseManyChats(page, originalIndex) {
     const search = frame.getByRole('searchbox', { name: '搜索聊天标题或 ID' });
     const rawIds = () => rows.locator('.chat-title').evaluateAll((elements) => elements.map((element) => element.title));
     const named = (name) => rows.filter({ has: frame.getByRole('heading', { name, exact: true }) });
-    const totals = () => frame.locator('#stats-folds, #stats-net, #stats-usd').allTextContents();
+    const metricIds = [
+        'stats-inclusion', 'stats-folds', 'stats-context', 'stats-context-note', 'stats-net', 'stats-usd',
+        'stats-usd-note', 'stats-gross', 'stats-repay', 'stats-summary',
+    ];
+    const totals = () => Promise.all(metricIds.map((id) => frame.locator('#' + id).textContent()));
+    const units = () => Promise.all(['folds', 'context', 'net', 'usd'].map(async (metric) => {
+        const unit = frame.locator('#stats-' + metric + '-unit');
+        return await unit.isVisible() ? await unit.textContent() : null;
+    }));
+    const indexNote = frame.locator('#stats-index-note');
     const targetId = additionalSessions.at(-1).id;
 
     async function refresh() {
@@ -417,21 +461,33 @@ async function exerciseManyChats(page, originalIndex) {
     await refresh();
     await frame.getByText('共 35 条', { exact: true }).waitFor();
     const allTotals = await totals();
+    assert.deepEqual(allTotals, [
+        '计入 33 / 35 条聊天', '38', '3,125', '32 / 33 条有历史量', '3,240', '约 0.12',
+        '32 / 33 条有金额', '3,300', '50', '10',
+    ]);
     assert.equal(await rows.count(), 10);
     assert.equal(await frame.locator('#chat-previous').isDisabled(), true);
     assert.equal(await named('批次核对 3').locator('.chat-folds').textContent(), '0');
-    assert.equal(await named('批次核对 3').locator('.chat-net').textContent(), '少用 0 tokens');
+    assert.equal(await named('批次核对 3').locator('.chat-net').textContent(), '0 tokens');
+    assert.equal(await named('批次核对 3').locator('.chat-context').textContent(), '0 tokens');
+    assert.equal(await named('批次核对 3').locator('.chat-usd').textContent(), '0.00 美元');
     assert.equal(await named('批次核对 4').locator('.chat-folds-label').textContent(), '当前保留的折叠块');
     assert.equal(await named('批次核对 4').locator('.chat-folds').textContent(), '2');
     assert.equal(await named('批次核对 4').locator('.chat-net').textContent(), '—');
+    assert.match(await named('批次核对 4').locator('.chat-ledger-note').textContent(), /缺少完整的原始账本/);
     assert.equal(await named('批次核对 5').locator('.chat-usd').textContent(), '少花不到 0.01 美元');
     assert.equal(await named('批次核对 6').locator('.chat-usd').textContent(), '多花不到 0.01 美元');
+    assert.equal(await named('批次核对 7').locator('.chat-context').textContent(), '—');
+    assert.equal(await named('批次核对 7').locator('.chat-ledger-note').textContent(), '计入汇总');
+    assert.equal(await named('批次核对 8').locator('.chat-usd').textContent(), '—');
+    assert.equal(await named('批次核对 8').locator('.chat-ledger-note').textContent(), '计入汇总');
 
     const discovered = await rawIds();
     for (let pageNumber = 2; pageNumber <= 4; pageNumber += 1) {
         await next.click();
         const ids = await rawIds();
         assert.equal(ids.length, pageNumber === 4 ? 5 : 10);
+        assert.deepEqual(await totals(), allTotals);
         discovered.push(...ids);
     }
 
@@ -468,7 +524,16 @@ async function exerciseManyChats(page, originalIndex) {
     await frame.getByText('共 2 条', { exact: true }).waitFor();
     assert.deepEqual(await rawIds(), [secondId, firstId]);
     assert.equal(await search.isVisible(), false);
-    assert.match(await frame.locator('#stats-coverage-note').textContent(), /33 个聊天未匹配本机索引/);
+    assert.deepEqual(await totals(), [
+        '计入 1 / 2 条聊天', '7', '125', '1 / 1 条有历史量', '140', '约 0.12',
+        '1 / 1 条有金额', '200', '50', '10',
+    ]);
+    const estimates = frame.getByText('估算明细与覆盖范围', { exact: true });
+    assert.equal(await frame.locator('#stats-coverage-note').isVisible(), false);
+    await estimates.click();
+    assert.equal(await frame.locator('#stats-coverage-note').isVisible(), true);
+    assert.match(await frame.locator('#stats-coverage-note').textContent(), /33 个聊天未匹配本机索引，未计入/);
+    await estimates.click();
 
     await rm(indexFile);
     await refresh();
@@ -476,8 +541,52 @@ async function exerciseManyChats(page, originalIndex) {
     const fallbackTitles = await rows.locator('.chat-title').allTextContents();
     assert.equal(new Set(fallbackTitles).size, 10);
     assert.ok(fallbackTitles.every((title) => title.startsWith('聊天 00000000…')));
+    assert.deepEqual(await totals(), allTotals);
+    assert.equal(await indexNote.isVisible(), true);
+    assert.match(await indexNote.textContent(), /本机索引暂不可用/);
+
+    const [zeroId, incompleteId] = titles.keys();
+    await writeFile(indexFile, localIndex[0]);
+    await refresh();
+    assert.deepEqual(await rawIds(), [zeroId]);
+    assert.equal(await indexNote.isVisible(), false);
+    assert.deepEqual(await totals(), [
+        '计入 1 / 1 条聊天', '0', '0', '1 / 1 条有历史量', '0', '0.00',
+        '1 / 1 条有金额', '0', '0', '0',
+    ]);
+    assert.deepEqual(await units(), ['次', 'tokens', 'tokens', '美元']);
+    assert.equal(await frame.locator('#stats-estimate-label').innerText(), '多轮净节省估算');
+    assert.equal(await frame.locator('#stats-usd-label').innerText(), '按 API 单价折算');
+    assert.equal(await rows.locator('.chat-ledger-note').getAttribute('data-state'), 'included');
+    assert.equal(await rows.locator('.chat-ledger-note').innerText(), '计入汇总');
+
+    await writeFile(indexFile, localIndex[1]);
+    await refresh();
+    assert.deepEqual(await rawIds(), [incompleteId]);
+    assert.deepEqual(await totals(), [
+        '计入 0 / 1 条聊天', '—', '—', '', '—', '—', '', '—', '—', '—',
+    ]);
+    assert.deepEqual(await units(), [null, null, null, null]);
+    assert.equal(await rows.locator('.chat-ledger-note').getAttribute('data-state'), 'incomplete_ledger');
+    assert.match(await rows.locator('.chat-ledger-note').innerText(), /缺少完整的原始账本/);
+    assert.equal(await frame.locator('#stats-usd-billing-note').innerText(), '订阅账单另算。');
+    console.log('recorded zeros show neutral labels and units, while missing summary fields hide units');
+
     await writeFile(indexFile, originalIndex);
-    console.log('35-chat pagination, search, missing and zero metrics, and short IDs passed');
+    await refresh();
+
+    await page.setViewportSize({ width: 375, height: 700 });
+    const narrow = await frame.locator('.summary-stats').evaluate((grid) => {
+        const inclusion = document.getElementById('stats-inclusion').getBoundingClientRect();
+        return {
+            columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+            withinWidth: document.documentElement.scrollWidth <= window.innerWidth,
+            inclusionVisible: inclusion.top >= 0 && inclusion.bottom <= window.innerHeight,
+        };
+    });
+    assert.deepEqual(narrow, { columns: 2, withinWidth: true, inclusionVisible: true });
+    await page.setViewportSize({ width: 1100, height: 900 });
+    console.log('35-chat totals, pagination, search, missing and zero fields, short IDs and narrow layout passed');
 }
 
 function runNative() {
@@ -534,18 +643,20 @@ try {
         windowsPage = await runWindows();
     }
 
-    const initial = await waitFor('initial panel shows two named chats and independent ledgers', (value) =>
-        value.kind === 'panel' && value.route === 'direct' && value.folds?.includes('共记录 16 次')
-        && value.net === '135' && value.threshold?.includes('50,000')
+    const initial = await waitFor('initial panel summarizes both indexed chats from the route archive', (value) =>
+        value.kind === 'panel' && value.route === 'direct' && value.savings?.folds === '16'
+        && value.savings.net === '135' && value.threshold?.includes('50,000')
         && value.draft === '73000' && value.savingDisabled === false);
     checkChats(initial.chats, 4, false, false);
+    checkTwoChatSummary(initial, 4, false);
     assert.equal(new URLSearchParams(new URL(initial.url).hash.slice(1)).get('launch'), launch);
 
     await stopFixture();
     const offline = await waitFor('offline panel retains both chats and the draft', (value) =>
         value.kind === 'panel' && value.documentId === initial.documentId && value.connection?.includes('自动重连')
-        && value.folds?.includes('共记录 16 次') && value.draft === '73000' && value.savingDisabled === true);
+        && value.savings?.folds === '16' && value.draft === '73000' && value.savingDisabled === true);
     assert.deepEqual(offline.chats, initial.chats);
+    assert.deepEqual(offline.savings, initial.savings);
 
     foldCount = 7;
     secondLastSeen = updatedSecondLastSeen;
@@ -556,13 +667,15 @@ try {
         value.kind === 'panel' && value.documentId === initial.documentId
         && value.savingsStatus?.includes('统计刷新失败') && value.threshold?.includes('60,000'));
     assert.deepEqual(failed.chats, initial.chats);
+    assert.deepEqual(failed.savings, initial.savings);
 
     statisticsUnavailable = false;
     const refreshed = await waitFor('statistics recovery reorders the two existing rows', (value) =>
         value.kind === 'panel' && value.documentId === initial.documentId && value.route === 'direct'
-        && value.folds?.includes('共记录 19 次') && value.threshold?.includes('60,000')
+        && value.savings?.folds === '19' && value.threshold?.includes('60,000')
         && value.draft === '73000' && value.savingsStatus === '' && value.savingDisabled === false);
     checkChats(refreshed.chats, 7, true, false);
+    checkTwoChatSummary(refreshed, 7, false);
     assert.deepEqual(refreshed.chats.map(({ node }) => node), initial.chats.map(({ node }) => node).reverse());
 
     await stopFixture();
@@ -573,9 +686,10 @@ try {
     await startFixture(startRouteService, pageSecret);
     const reopened = await waitFor('reopened panel labels conflicting values and excludes them from totals', (value) =>
         value.kind === 'panel' && value.documentId > initial.documentId && value.route === 'direct'
-        && value.folds?.includes('共记录 7 次') && value.net === '140'
+        && value.savings?.folds === '7' && value.savings.net === '140'
         && value.threshold?.includes('60,000') && value.draft === '60000');
     checkChats(reopened.chats, 7, true, true);
+    checkTwoChatSummary(reopened, 7, true);
     assert.equal(new URLSearchParams(new URL(reopened.url).hash.slice(1)).get('launch'), launch);
     if (windowsPage) {
         await exerciseManyChats(windowsPage, index);

@@ -7,10 +7,10 @@
     <meta name="codex-route-panel-version" content="__ROUTE_PANEL_VERSION__">
     <meta name="codex-route-panel-instance" content="__ROUTE_PANEL_INSTANCE__">
     <title>Codex 上下文压缩</title>
-    <link rel="stylesheet" href="/style.css?v=18">
+    <link rel="stylesheet" href="/style.css?v=19">
     <script defer src="/launch-url.js?v=1"></script>
     <script defer src="/app.js?v=16"></script>
-    <script defer src="/metrics.js?v=18"></script>
+    <script defer src="/metrics.js?v=19"></script>
 </head>
 <body>
     <main>
@@ -22,9 +22,73 @@
             <button id="refresh" type="button" class="button secondary"><span aria-hidden="true">↻</span> 刷新</button>
             <p class="hint" id="connection-status" role="status"></p>
         </header>
-        <section class="panel overview" aria-labelledby="chat-label">
+        <section class="panel overview" aria-labelledby="savings-label">
             <div class="section-heading">
-                <h2 id="chat-label">Codex 聊天明细</h2>
+                <h2 id="savings-label">汇总</h2>
+                <div>
+                    <p class="chat-count" id="stats-inclusion" role="status"></p>
+                    <p class="hint" id="stats-index-note" role="status"></p>
+                </div>
+            </div>
+            <dl class="health summary-stats">
+                <div>
+                    <dt>折叠次数</dt>
+                    <dd><strong id="stats-folds">—</strong> <span id="stats-folds-unit" hidden>次</span></dd>
+                </div>
+                <div>
+                    <dt>已折叠历史</dt>
+                    <dd>
+                        <strong id="stats-context">—</strong> <span id="stats-context-unit" hidden>tokens</span>
+                    </dd>
+                    <dd class="hint" id="stats-context-note"></dd>
+                </div>
+                <div>
+                    <dt id="stats-estimate-label">多轮净节省估算</dt>
+                    <dd><strong id="stats-net">—</strong> <span id="stats-net-unit" hidden>tokens</span></dd>
+                </div>
+                <div>
+                    <dt id="stats-usd-label">按 API 单价折算</dt>
+                    <dd><strong id="stats-usd">—</strong> <span id="stats-usd-unit" hidden>美元</span></dd>
+                    <dd class="hint" id="stats-usd-note"></dd>
+                    <dd class="hint" id="stats-usd-billing-note">订阅账单另算。</dd>
+                </div>
+            </dl>
+            <p class="hint" id="stats-status" role="status">正在读取聊天统计…</p>
+            <details class="summary-details">
+                <summary>估算明细与覆盖范围</summary>
+                <p class="hint">汇总涵盖全部聊天明细页，只计入归属已核实且完整的原始账本。金额按 API 单价折算。</p>
+                <div class="charts">
+                    <div class="chart">
+                        <h3>多轮估算明细</h3>
+                        <div class="bar-row">
+                            <label for="bar-gross">少发送的历史</label>
+                            <strong id="stats-gross">—</strong>
+                            <meter id="bar-gross" aria-hidden="true" min="0" max="1" value="0"></meter>
+                        </div>
+                        <div class="bar-row">
+                            <label for="bar-repay">缓存失效后重读</label>
+                            <strong id="stats-repay">—</strong>
+                            <meter id="bar-repay" aria-hidden="true" min="0" max="1" value="0"></meter>
+                        </div>
+                        <div class="bar-row">
+                            <label for="bar-summary">摘要占用</label>
+                            <strong id="stats-summary">—</strong>
+                            <meter id="bar-summary" aria-hidden="true" min="0" max="1" value="0"></meter>
+                        </div>
+                        <p class="hint">多轮净节省为少发送的历史量减去缓存重读和摘要开销。</p>
+                    </div>
+                    <div class="chart coverage">
+                        <h3>走过代理的 Codex Desktop 聊天</h3>
+                        <p class="coverage-value" id="stats-coverage">—</p>
+                        <meter id="bar-coverage" aria-hidden="true" min="0" max="1" value="0"></meter>
+                        <p class="hint" id="stats-coverage-note">按转发日志中的原始聊天 ID 去重。</p>
+                    </div>
+                </div>
+            </details>
+        </section>
+        <section class="panel" aria-labelledby="chat-label">
+            <div class="section-heading">
+                <h2 id="chat-label">聊天明细</h2>
                 <p class="chat-count" id="chat-count" role="status"></p>
             </div>
             <div class="chat-tools" id="chat-tools" hidden>
@@ -36,7 +100,6 @@
                     <button id="chat-next" class="button secondary" type="button" aria-controls="chat-list">下一页</button>
                 </nav>
             </div>
-            <p class="hint" id="stats-status" role="status">正在读取聊天统计…</p>
             <p class="hint" id="chat-index-note"></p>
             <ul id="chat-list" class="chat-list" role="list"></ul>
             <template id="chat-row-template">
@@ -66,53 +129,6 @@
                     <p class="hint chat-ledger-note"></p>
                 </li>
             </template>
-        </section>
-        <section class="panel" aria-labelledby="savings-label">
-            <div class="section-heading">
-                <h2 id="savings-label">历史统计</h2>
-            </div>
-            <div class="fold-summary">
-                <strong id="stats-folds">—</strong>
-                <p class="hint" id="stats-folds-note">正在读取 Codex 的折叠记录…</p>
-            </div>
-            <div class="charts estimates">
-                <div class="estimate">
-                    <h3 id="stats-estimate-label">多轮请求估算</h3>
-                    <p><strong id="stats-net">—</strong> <span>tokens</span></p>
-                    <p class="hint">同一段历史会随多个请求重复发送。这里估算少发的总量，再扣掉缓存和摘要开销。</p>
-                </div>
-                <div class="estimate">
-                    <h3 id="stats-usd-label">按 API 单价折算</h3>
-                    <p><strong id="stats-usd">—</strong> <span id="stats-usd-unit" hidden>美元</span></p>
-                    <p class="hint" id="stats-usd-note">订阅账单另算。</p>
-                </div>
-            </div>
-            <div class="charts">
-                <div class="chart">
-                    <h3>多轮估算明细</h3>
-                    <div class="bar-row">
-                        <label for="bar-gross">少发送的历史</label>
-                        <strong id="stats-gross">—</strong>
-                        <meter id="bar-gross" aria-hidden="true" min="0" max="1" value="0"></meter>
-                    </div>
-                    <div class="bar-row">
-                        <label for="bar-repay">缓存失效后重读</label>
-                        <strong id="stats-repay">—</strong>
-                        <meter id="bar-repay" aria-hidden="true" min="0" max="1" value="0"></meter>
-                    </div>
-                    <div class="bar-row">
-                        <label for="bar-summary">摘要占用</label>
-                        <strong id="stats-summary">—</strong>
-                        <meter id="bar-summary" aria-hidden="true" min="0" max="1" value="0"></meter>
-                    </div>
-                </div>
-                <div class="chart coverage">
-                    <h3>走过代理的 Codex Desktop 聊天</h3>
-                    <p class="coverage-value" id="stats-coverage">—</p>
-                    <meter id="bar-coverage" aria-hidden="true" min="0" max="1" value="0"></meter>
-                    <p class="hint" id="stats-coverage-note">按转发日志中的原始聊天 ID 去重。</p>
-                </div>
-            </div>
         </section>
         <section class="panel" aria-labelledby="route-label">
             <div class="section-heading">
