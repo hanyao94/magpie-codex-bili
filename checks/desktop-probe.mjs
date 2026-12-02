@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, writeFile, readdir, rename, rm, cp } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -151,17 +152,6 @@ async function runWindows() {
     const modulePath = process.env.MAGPIE_PLAYWRIGHT_MODULE
         || join(repository, 'node_modules', 'playwright-core', 'index.mjs');
     const { chromium } = await import(pathToFileURL(modulePath).href);
-    const browser = await chromium.launch({
-        channel: 'msedge',
-        args: [
-            // The fixture routes Wails assets through Playwright. Edge sees that host as a web origin.
-            '--disable-features=IsolateSandboxedIframes,LocalNetworkAccessChecks',
-            '--no-proxy-server',
-        ],
-    });
-    closeBrowser = () => browser.close();
-    const context = await browser.newContext();
-    await context.addInitScript({ path: observer });
     const extensions = { html: 'text/html', js: 'text/javascript' };
     const source = windowOrigin + windowPath;
     const policy = [
@@ -173,38 +163,78 @@ async function runWindows() {
         "frame-src 'none'",
         "frame-ancestors 'self'",
     ].join('; ');
-    await context.route(windowOrigin + '/**', async (route) => {
-        const url = new URL(route.request().url());
-        if (url.pathname === '/') {
+
+    async function serveWindow(request, response) {
+        if (request.headers.host !== 'wails.localhost' || request.method !== 'GET') {
+            response.writeHead(403).end();
+            return;
+        }
+
+        response.setHeader('Cache-Control', 'no-store');
+        const path = new URL(request.url, windowOrigin).pathname;
+        console.log('windows asset ' + request.url);
+        if (path === '/') {
             const frame = '<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" allow=""'
                 + ' src="' + launch + '" style="width:100%;height:95vh;border:0"></iframe>';
-            await route.fulfill({ contentType: 'text/html', body: frame });
+            response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(frame);
             return;
         }
 
-        const file = url.pathname.slice(windowPath.length);
+        const file = path.slice(windowPath.length);
         const allowed = ['index.html', 'boot.js', 'launch-url.js', '_magpie/bridge.js'].includes(file)
             || file === '.runtime/startup-' + port + '.js';
-        if (!url.pathname.startsWith(windowPath) || !allowed) {
-            await route.fulfill({ status: 404 });
+        if (!path.startsWith(windowPath) || !allowed) {
+            response.writeHead(404).end();
             return;
         }
 
-        try {
-            const mime = extensions[file.split('.').at(-1)] + '; charset=utf-8';
-            const body = file === '_magpie/bridge.js'
-                ? 'window.magpie = { ready: Promise.resolve() };'
-                : await readFile(join(plugin, 'page', file));
-            await route.fulfill({ contentType: mime, headers: { 'Content-Security-Policy': policy }, body });
-        } catch (error) {
-            if (error.code !== 'ENOENT') {
-                throw error;
+        const mime = extensions[file.split('.').at(-1)] + '; charset=utf-8';
+        const body = file === '_magpie/bridge.js'
+            ? 'window.magpie = { ready: Promise.resolve() };'
+            : await readFile(join(plugin, 'page', file));
+        response.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Security-Policy': policy,
+        }).end(body);
+    }
+
+    const shell = createServer((request, response) => {
+        serveWindow(request, response).catch((error) => {
+            const missing = error.code === 'ENOENT';
+            if (!missing) {
+                console.error(error);
             }
 
-            await route.fulfill({ status: 404 });
-        }
+            response.writeHead(missing ? 404 : 500).end();
+        });
+    });
+    await new Promise((resolve, reject) => {
+        shell.once('error', reject);
+        shell.listen(0, '127.0.0.1', resolve);
+    });
+    closeBrowser = () => new Promise((resolve) => {
+        shell.close(resolve);
+        shell.closeAllConnections();
     });
 
+    const browser = await chromium.launch({
+        channel: 'msedge',
+        args: [
+            '--disable-features=IsolateSandboxedIframes',
+            '--no-proxy-server',
+            '--host-resolver-rules=MAP wails.localhost 127.0.0.1:' + shell.address().port,
+        ],
+    });
+    const closeShell = closeBrowser;
+    const context = await browser.newContext();
+    closeBrowser = async () => {
+        try {
+            await browser.close();
+        } finally {
+            await closeShell();
+        }
+    };
+    await context.addInitScript({ path: observer });
     const page = await context.newPage();
     page.on('console', (event) => report(event.text()));
     page.on('pageerror', (error) => console.error(error));
@@ -216,16 +246,17 @@ async function runWindows() {
     });
     const screenshot = process.env.MAGPIE_PROBE_SCREENSHOT;
     if (screenshot) {
+        const closeWindows = closeBrowser;
         closeBrowser = async () => {
             try {
-                await page.screenshot({ path: screenshot });
+                await page.screenshot({ path: screenshot, timeout: 5_000 });
             } finally {
-                await browser.close();
+                await closeWindows();
             }
         };
     }
 
-    await page.goto(windowOrigin + '/', { waitUntil: 'domcontentloaded' });
+    await page.goto(windowOrigin + '/', { waitUntil: 'domcontentloaded', timeout: 10_000 });
 }
 
 function runNative() {
