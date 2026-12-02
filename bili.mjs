@@ -1,8 +1,10 @@
-import { readCodexRouteEvidence } from './proxy-history.mjs';
+import { readCodexChatIndex } from './codex-chat-index.mjs';
+import { normalizeCodexId, readCodexRouteEvidence } from './proxy-history.mjs';
 
 const BILI_ORIGIN = 'http://127.0.0.1:8787';
 const DEFAULT_GROWTH_TOKENS = 50_000;
 const MAX_GROWTH_TOKENS = 1_000_000;
+const LEDGER_FIELDS = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
 
 class BiliError extends Error {
     constructor(code) {
@@ -20,8 +22,7 @@ function isThreshold(value) {
 }
 
 function isLedger(session) {
-    const fields = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
-    return session.hasLedger === true && fields.every((key) => Number.isFinite(session[key]));
+    return session?.hasLedger === true && LEDGER_FIELDS.every((key) => Number.isFinite(session[key]));
 }
 
 function isDesktop(session) {
@@ -30,7 +31,7 @@ function isDesktop(session) {
 
 function sessionTime(session) {
     const time = typeof session.lastSeen === 'string' ? Date.parse(session.lastSeen) : session.lastSeen;
-    return Number.isFinite(time) ? time : null;
+    return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? time : null;
 }
 
 function sessionFolds(session) {
@@ -70,53 +71,57 @@ function countCodexFolds(sessions) {
 
 function groupDesktopSessions(desktop, routeEvidence) {
     const groups = new Map();
+    const recordsById = new Map();
     let unresolved = 0;
+
     for (const session of desktop) {
-        const original = routeEvidence.get(session.id);
-        if (!original) {
+        const id = normalizeCodexId(session.id);
+        const seen = sessionTime(session);
+        const previous = recordsById.get(id);
+        if (!previous || (seen ?? -Infinity) > (sessionTime(previous) ?? -Infinity)) {
+            recordsById.set(id, session);
+        }
+
+        const originalId = routeEvidence.get(id);
+        if (!originalId) {
             unresolved += 1;
             continue;
         }
 
-        const group = groups.get(original) ?? { primary: null, lastSeen: null };
-        if (session.id === original) {
-            group.primary = session;
-        }
-
-        const seen = sessionTime(session);
+        const group = groups.get(originalId) ?? { id: originalId, lastSeen: null };
         if (seen !== null && (group.lastSeen === null || seen > group.lastSeen)) {
             group.lastSeen = seen;
         }
-        groups.set(original, group);
+        groups.set(originalId, group);
+    }
+
+    for (const group of groups.values()) {
+        const sameId = recordsById.get(group.id);
+        const association = routeEvidence.get(group.id);
+        group.primary = association === group.id ? sameId : undefined;
+        // 这条聊天已由其他转发记录确认。冲突的同 ID 账本只可用于展示。
+        group.unverified = association === null ? sameId : undefined;
     }
 
     return { groups: [...groups.values()], unresolved };
 }
 
-function latestDesktopSession(groups) {
-    let latest = null;
-    for (const group of groups) {
-        if (group.lastSeen !== null && (!latest || group.lastSeen > latest.lastSeen)) {
-            latest = group;
-        }
-    }
-
-    if (!latest) {
-        return null;
-    }
-
-    const session = latest.primary;
-    const measured = session && isLedger(session);
+function projectDesktopChat(group, index) {
+    const session = group.primary ?? group.unverified;
+    const measured = isLedger(session);
     return {
-        lastSeen: latest.lastSeen,
+        id: group.id,
+        title: index?.get(group.id) ?? null,
+        lastSeen: group.lastSeen,
         folds: session ? sessionFolds(session) : null,
-        netSaved: measured ? Math.round(session.netSaved) : null,
+        tokensSaved: Number.isFinite(session?.tokensSaved) ? session.tokensSaved : null,
+        netSaved: measured ? session.netSaved : null,
         savedUsd: measured && Number.isFinite(session.savedUsd) ? session.savedUsd : null,
-        tokensSaved: Number.isFinite(session?.tokensSaved) ? Math.round(session.tokensSaved) : null,
+        ledgerSource: group.unverified ? 'unverified_same_id' : null,
     };
 }
 
-export function summarizeDesktopSessions(sessions, routeEvidence) {
+export function summarizeDesktopSessions(sessions, routeEvidence, index = null) {
     if (!Array.isArray(sessions)) {
         throw new BiliError('stats_unavailable');
     }
@@ -126,20 +131,25 @@ export function summarizeDesktopSessions(sessions, routeEvidence) {
     const primary = groups.map(({ primary }) => primary).filter(Boolean);
     const measured = primary.filter(isLedger);
     const priced = measured.filter((session) => Number.isFinite(session.savedUsd));
-    const fields = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
     const sum = (key) => Math.round(measured.reduce((total, session) => total + session[key], 0));
+    const chats = groups
+        .filter(({ id }) => index === null || index.has(id))
+        .sort((a, b) => (b.lastSeen ?? -Infinity) - (a.lastSeen ?? -Infinity) || a.id.localeCompare(b.id))
+        .map((group) => projectDesktopChat(group, index));
 
     return {
         desktopCount: groups.length,
         unresolvedDesktopCount: unresolved,
+        unlistedDesktopCount: groups.length - chats.length,
+        indexAvailable: index !== null,
         measuredCount: measured.length,
         foldActivity: countCodexFolds([...primary, ...sessions.filter((session) => !isDesktop(session))]),
         apiEstimate: priced.length > 0 ? {
             usd: priced.reduce((total, session) => total + session.savedUsd, 0),
             sessionCount: priced.length,
         } : null,
-        totals: measured.length > 0 ? Object.fromEntries(fields.map((key) => [key, sum(key)])) : null,
-        current: latestDesktopSession(groups),
+        totals: measured.length > 0 ? Object.fromEntries(LEDGER_FIELDS.map((key) => [key, sum(key)])) : null,
+        chats,
     };
 }
 
@@ -173,7 +183,7 @@ function parseConfig(raw) {
     }
 }
 
-export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGIN) {
+export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGIN, directories = {}) {
     async function call(path, options = {}) {
         try {
             const response = await fetcher(origin + path, {
@@ -208,12 +218,19 @@ export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGI
     return {
         async savings() {
             const result = await call('/__bili/sessions');
-            if (!Array.isArray(result.sessions)) {
+            if (!Array.isArray(result?.sessions)) {
                 throw new BiliError('stats_unavailable');
             }
 
             const ids = new Set(result.sessions.filter(isDesktop).map(({ id }) => id));
-            return summarizeDesktopSessions(result.sessions, await readCodexRouteEvidence(ids));
+            const evidence = await readCodexRouteEvidence(ids, directories);
+            if (evidence === null) {
+                throw new BiliError('stats_unavailable');
+            }
+
+            const originalIds = new Set([...evidence.values()].filter(Boolean));
+            const index = await readCodexChatIndex(originalIds, directories);
+            return summarizeDesktopSessions(result.sessions, evidence, index);
         },
         async threshold() {
             return thresholdStatus(await configuration());

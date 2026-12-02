@@ -8,6 +8,21 @@ const metrics = (() => {
     });
     const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
     const statsStatus = byId('stats-status');
+    const chatList = byId('chat-list');
+    const chatTemplate = byId('chat-row-template');
+    const chatIndexNote = byId('chat-index-note');
+    const chatCount = byId('chat-count');
+    const chatTools = byId('chat-tools');
+    const chatSearch = byId('chat-search');
+    const chatPager = byId('chat-pager');
+    const chatPrevious = byId('chat-previous');
+    const chatNext = byId('chat-next');
+    const chatPageLabel = byId('chat-page');
+    const chatRows = new Map();
+    const pageSize = 10;
+    let chats = [];
+    let chatIndexAvailable = true;
+    let chatPage = 0;
     const thresholdInput = byId('growth-tokens');
     const thresholdSave = byId('threshold-save');
     const thresholdStatus = byId('threshold-status');
@@ -46,12 +61,17 @@ const metrics = (() => {
         element.title = Number.isFinite(value) ? number.format(value) + ' tokens' : '';
     }
 
+    function readableDollars(value) {
+        const amount = Math.abs(value);
+        return amount > 0 && amount < 0.01 ? '不到 0.01' : '约 ' + dollars.format(amount);
+    }
+
     function showApiEstimate(estimate, measuredCount) {
         const value = estimate?.usd;
         const available = Number.isFinite(value);
         const label = value < 0 ? '按 API 单价估算多花' : '按 API 单价估算少花';
         byId('stats-usd-label').textContent = available ? label : '按 API 单价折算';
-        byId('stats-usd').textContent = available ? '约 ' + dollars.format(Math.abs(value)) : '—';
+        byId('stats-usd').textContent = available ? readableDollars(value) : '—';
         byId('stats-usd').dataset.state = value < 0 ? 'negative' : '';
         byId('stats-usd-unit').hidden = !available;
         byId('stats-usd-note').textContent = available && estimate.sessionCount < measuredCount
@@ -78,29 +98,128 @@ const metrics = (() => {
         note.textContent = '包含桌面端和 CLI。仅有保留折叠块的记录不计入，避免重复计入同一聊天继承的折叠。';
     }
 
-    function showCurrentSession(session) {
-        byId('current-session-note').textContent = session
-            ? `按代理最近收到请求的 Codex Desktop 会话显示。最后请求：${date.format(session.lastSeen)}。`
-            : '代理尚无可定位的 Codex Desktop 会话。';
-        const folds = session?.folds;
-        byId('current-folds-label').textContent = folds?.retainedOnly ? '当前保留的折叠块' : '折叠次数';
-        byId('current-folds').textContent = Number.isSafeInteger(folds?.count) ? number.format(folds.count) : '—';
-        showTokenEstimate('current-context', session?.tokensSaved);
-        if (Number.isFinite(session?.tokensSaved)) {
-            byId('current-context').textContent += ' tokens';
+    function shortChatId(id) {
+        return id.slice(0, 8) + '…' + id.slice(-8);
+    }
+
+    function countChatsBy(items, keyOf) {
+        const counts = new Map();
+        for (const item of items) {
+            const key = keyOf(item);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
         }
 
-        const net = session?.netSaved;
-        byId('current-net').textContent = Number.isFinite(net)
-            ? `${net < 0 ? '多用' : '少用'} ${readableTokens(net)} tokens`
-            : '—';
-        const usd = session?.savedUsd;
-        byId('current-usd').textContent = Number.isFinite(usd)
-            ? `${usd < 0 ? '多花' : '少花'}约 ${dollars.format(Math.abs(usd))} 美元`
-            : '—';
-        byId('current-estimate-note').textContent = session
-            ? (Number.isFinite(net) ? '仅估算这条会话的多轮请求。订阅账单另算。' : '这条会话暂无完整节省估算。')
-            : '';
+        return counts;
+    }
+
+    function setChats(items, indexAvailable) {
+        const names = countChatsBy(items, ({ title }) => title);
+        const shortIds = countChatsBy(items, ({ id }) => shortChatId(id));
+        chats = items.map((chat) => {
+            const shortId = shortChatId(chat.id);
+            const shownId = shortIds.get(shortId) > 1 ? chat.id : shortId;
+            let label = chat.title ?? '聊天 ' + shownId;
+            if (chat.title && names.get(chat.title) > 1) {
+                label += ' · ' + shownId;
+            }
+
+            return { ...chat, label };
+        });
+        chatIndexAvailable = indexAvailable;
+        renderChatPage();
+    }
+
+    function showChat(row, chat) {
+        const title = row.querySelector('.chat-title');
+        if (title.textContent !== chat.label) {
+            title.textContent = chat.label;
+        }
+        title.title = chat.id;
+
+        const requestTime = row.querySelector('.chat-request time');
+        if (Number.isFinite(chat.lastSeen)) {
+            requestTime.dateTime = new Date(chat.lastSeen).toISOString();
+            requestTime.textContent = date.format(chat.lastSeen);
+        } else {
+            requestTime.removeAttribute('datetime');
+            requestTime.textContent = '—';
+        }
+
+        const { folds, tokensSaved, netSaved, savedUsd, ledgerSource } = chat;
+        row.querySelector('.chat-folds-label').textContent = folds?.retainedOnly ? '当前保留的折叠块' : '折叠次数';
+        row.querySelector('.chat-folds').textContent = Number.isSafeInteger(folds?.count)
+            ? number.format(folds.count) : '—';
+        const context = row.querySelector('.chat-context');
+        context.textContent = Number.isFinite(tokensSaved)
+            ? readableTokens(tokensSaved) + ' tokens' : '—';
+        context.title = Number.isFinite(tokensSaved) ? number.format(tokensSaved) + ' tokens' : '';
+        const net = row.querySelector('.chat-net');
+        net.textContent = Number.isFinite(netSaved)
+            ? (netSaved < 0 ? '多用 ' : '少用 ') + readableTokens(netSaved) + ' tokens' : '—';
+        net.title = Number.isFinite(netSaved) ? number.format(netSaved) + ' tokens' : '';
+        const usd = row.querySelector('.chat-usd');
+        if (!Number.isFinite(savedUsd)) {
+            usd.textContent = '—';
+        } else {
+            const direction = savedUsd < 0 ? '多花' : '少花';
+            const formatted = readableDollars(savedUsd);
+            usd.textContent = direction + formatted + ' 美元';
+        }
+        row.querySelector('.chat-ledger-note').textContent = ledgerSource === 'unverified_same_id'
+            ? '同 ID 代理账本原值，归属待核实，未纳入总计。' : '';
+    }
+
+    function showChatRows(page) {
+        const present = new Set(page.map(({ id }) => id));
+        for (const [id, row] of chatRows) {
+            if (!present.has(id)) {
+                row.remove();
+                chatRows.delete(id);
+            }
+        }
+
+        for (const [index, chat] of page.entries()) {
+            let row = chatRows.get(chat.id);
+            if (!row) {
+                row = chatTemplate.content.firstElementChild.cloneNode(true);
+                chatRows.set(chat.id, row);
+            }
+
+            showChat(row, chat);
+            const existing = chatList.children[index] ?? null;
+            if (row !== existing) {
+                chatList.insertBefore(row, existing);
+            }
+        }
+    }
+
+    function renderChatPage() {
+        const query = chatSearch.value.trim().toLowerCase();
+        const matches = query
+            ? chats.filter(({ id, label }) => id.toLowerCase().includes(query) || label.toLowerCase().includes(query))
+            : chats;
+        const pageCount = Math.max(1, Math.ceil(matches.length / pageSize));
+        chatPage = Math.max(0, Math.min(chatPage, pageCount - 1));
+        const start = chatPage * pageSize;
+        showChatRows(matches.slice(start, start + pageSize));
+
+        chatCount.textContent = query
+            ? `匹配 ${number.format(matches.length)} 条 · 共 ${number.format(chats.length)} 条`
+            : `共 ${number.format(chats.length)} 条`;
+        chatTools.hidden = chats.length <= pageSize && chatSearch.value === '';
+        chatPager.hidden = pageCount <= 1;
+        chatPageLabel.textContent = `第 ${number.format(chatPage + 1)} / ${number.format(pageCount)} 页`;
+        chatPrevious.disabled = chatPage === 0;
+        chatNext.disabled = chatPage + 1 === pageCount;
+        if (query && matches.length === 0) {
+            chatIndexNote.textContent = '没有匹配的聊天。';
+        } else if (chats.length === 0) {
+            chatIndexNote.textContent = chatIndexAvailable
+                ? '暂无可与本机 Codex 索引核对的聊天。' : '暂无可核实归属的 Codex 聊天。';
+        } else {
+            chatIndexNote.textContent = chatIndexAvailable
+                ? '' : '暂时无法读取本机 Codex 索引，显示已核实的聊天短 ID。';
+        }
     }
 
     function describeCoverage(stats) {
@@ -124,7 +243,7 @@ const metrics = (() => {
             byId(id).textContent = Number.isFinite(value) ? number.format(value) : '—';
         }
         const totals = stats?.totals;
-        showCurrentSession(stats?.current);
+        setChats(stats.chats, stats.indexAvailable);
         showFoldActivity(stats?.foldActivity);
         showTokenEstimate('stats-net', totals?.netSaved);
         showApiEstimate(stats?.apiEstimate, stats?.measuredCount);
@@ -136,20 +255,16 @@ const metrics = (() => {
         showBar('bar-coverage', stats?.measuredCount, stats?.desktopCount ?? 0);
         byId('stats-net').dataset.state = totals?.netSaved < 0 ? 'negative' : '';
         byId('stats-coverage').textContent = describeCoverage(stats);
-        byId('stats-coverage-note').textContent = stats?.unresolvedDesktopCount > 0
-            ? `按原始聊天 ID 去重。另有 ${number.format(stats.unresolvedDesktopCount)} 条记录无法核实归属，未计入。`
-            : '按转发日志中的原始聊天 ID 去重。';
-
-        if (!stats) {
-            statsStatus.textContent = '代理统计暂不可用。';
-            return;
+        const coverage = ['按转发日志中的原始聊天 ID 去重。'];
+        if (stats.unlistedDesktopCount > 0) {
+            coverage.push('有 ' + number.format(stats.unlistedDesktopCount) + ' 个聊天未匹配本机索引。');
         }
 
-        if (!stats.measuredCount) {
-            statsStatus.textContent = '代理尚未提供可计算净节省的 Codex Desktop 会话。';
-            return;
+        if (stats.unresolvedDesktopCount > 0) {
+            coverage.push('另有 ' + number.format(stats.unresolvedDesktopCount) + ' 条代理记录无法核实归属，未计入。');
         }
 
+        byId('stats-coverage-note').textContent = coverage.join(' ');
         statsStatus.textContent = '';
     }
 
@@ -266,6 +381,18 @@ const metrics = (() => {
         }
     }
 
+    chatSearch.addEventListener('input', () => {
+        chatPage = 0;
+        renderChatPage();
+    });
+    chatPrevious.addEventListener('click', () => {
+        chatPage -= 1;
+        renderChatPage();
+    });
+    chatNext.addEventListener('click', () => {
+        chatPage += 1;
+        renderChatPage();
+    });
     thresholdSave.addEventListener('click', () => void saveThreshold());
     thresholdInput.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.isComposing) {

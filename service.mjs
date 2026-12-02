@@ -12,12 +12,12 @@ const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v17';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v18';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
     { path: '/app.js?v=16', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/metrics.js?v=15', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/style.css?v=16', file: './ui/style.css', type: 'text/css; charset=utf-8' },
+    { path: '/metrics.js?v=18', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/style.css?v=18', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
 const READS = new Set(['/api/status', '/api/savings', '/api/threshold']);
 const ACTIONS = new Map([
@@ -89,6 +89,7 @@ async function readThresholdChange(request) {
 
 function sendBiliError(response, error) {
     const codes = {
+        stats_unavailable: 503,
         threshold_invalid: 400,
         threshold_config_unsupported: 409,
         threshold_conflict: 409,
@@ -106,7 +107,7 @@ export async function startRouteService({
     platform = process.platform,
     home,
     fetcher = globalThis.fetch,
-    bili = createBiliClient(fetcher),
+    bili = createBiliClient(fetcher, undefined, { env, platform, home }),
     pageSecret,
 } = {}) {
     const routeConfig = createRouteConfig({ env, platform, home, fetcher });

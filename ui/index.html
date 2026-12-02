@@ -7,10 +7,10 @@
     <meta name="codex-route-panel-version" content="__ROUTE_PANEL_VERSION__">
     <meta name="codex-route-panel-instance" content="__ROUTE_PANEL_INSTANCE__">
     <title>Codex 上下文压缩</title>
-    <link rel="stylesheet" href="/style.css?v=16">
+    <link rel="stylesheet" href="/style.css?v=18">
     <script defer src="/launch-url.js?v=1"></script>
     <script defer src="/app.js?v=16"></script>
-    <script defer src="/metrics.js?v=15"></script>
+    <script defer src="/metrics.js?v=18"></script>
 </head>
 <body>
     <main>
@@ -22,32 +22,50 @@
             <button id="refresh" type="button" class="button secondary"><span aria-hidden="true">↻</span> 刷新</button>
             <p class="hint" id="connection-status" role="status"></p>
         </header>
-        <section class="panel overview" aria-labelledby="current-label">
+        <section class="panel overview" aria-labelledby="chat-label">
             <div class="section-heading">
-                <div>
-                    <h2 id="current-label">当前会话</h2>
-                    <p class="hint" id="current-session-note">按代理最近收到请求的 Codex Desktop 会话显示。</p>
-                </div>
+                <h2 id="chat-label">Codex 聊天明细</h2>
+                <p class="chat-count" id="chat-count" role="status"></p>
             </div>
-            <dl class="health session-stats">
-                <div>
-                    <dt id="current-folds-label">折叠次数</dt>
-                    <dd id="current-folds">—</dd>
-                </div>
-                <div>
-                    <dt>已折叠的历史上下文</dt>
-                    <dd id="current-context">—</dd>
-                </div>
-                <div>
-                    <dt>多轮净节省估算</dt>
-                    <dd id="current-net">—</dd>
-                </div>
-                <div>
-                    <dt>按 API 单价折算</dt>
-                    <dd id="current-usd">—</dd>
-                </div>
-            </dl>
-            <p class="hint" id="current-estimate-note"></p>
+            <div class="chat-tools" id="chat-tools" hidden>
+                <input id="chat-search" class="chat-search" type="search" placeholder="搜索聊天标题或 ID"
+                    aria-label="搜索聊天标题或 ID" aria-controls="chat-list" maxlength="200">
+                <nav class="chat-pager" id="chat-pager" aria-label="聊天明细分页" hidden>
+                    <button id="chat-previous" class="button secondary" type="button" aria-controls="chat-list">上一页</button>
+                    <span id="chat-page" aria-live="polite"></span>
+                    <button id="chat-next" class="button secondary" type="button" aria-controls="chat-list">下一页</button>
+                </nav>
+            </div>
+            <p class="hint" id="stats-status" role="status">正在读取聊天统计…</p>
+            <p class="hint" id="chat-index-note"></p>
+            <ul id="chat-list" class="chat-list" role="list"></ul>
+            <template id="chat-row-template">
+                <li class="chat-row">
+                    <div class="chat-heading">
+                        <h3 class="chat-title"></h3>
+                        <p class="chat-request">最近可核实请求 <time></time></p>
+                    </div>
+                    <dl class="health session-stats">
+                        <div>
+                            <dt class="chat-folds-label">折叠次数</dt>
+                            <dd class="chat-folds"></dd>
+                        </div>
+                        <div>
+                            <dt>已折叠历史</dt>
+                            <dd class="chat-context"></dd>
+                        </div>
+                        <div>
+                            <dt>多轮净节省估算</dt>
+                            <dd class="chat-net"></dd>
+                        </div>
+                        <div>
+                            <dt>按 API 单价折算</dt>
+                            <dd class="chat-usd"></dd>
+                        </div>
+                    </dl>
+                    <p class="hint chat-ledger-note"></p>
+                </li>
+            </template>
         </section>
         <section class="panel" aria-labelledby="savings-label">
             <div class="section-heading">
@@ -95,7 +113,6 @@
                     <p class="hint" id="stats-coverage-note">按转发日志中的原始聊天 ID 去重。</p>
                 </div>
             </div>
-            <p id="stats-status" class="hint" role="status">正在读取代理统计…</p>
         </section>
         <section class="panel" aria-labelledby="route-label">
             <div class="section-heading">

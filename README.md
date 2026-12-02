@@ -1,26 +1,18 @@
 # Codex 上下文压缩
 
-Windows 和 macOS 的 Magpie 桌面插件，当前为兼容性预览版。打开插件页可切换 Codex 的代理线路、查看共享 billion-context 的健康状态和 token 节省，并调整折叠提醒阈值。
+Windows 和 macOS 的 Magpie 桌面插件，支持按聊天查看折叠次数和估算节省。打开插件页可切换 Codex 的代理线路、查看共享 billion-context 的健康状态和 token 节省，并调整折叠提醒阈值。
 
 ## 安装
 
-Windows 稳定版可从 npm 安装：
+Windows 和 macOS 都可以在 Magpie 的「插件 → 发现」中搜索 codex-bili-magpie-route，也可以通过 Magpie CLI 安装：
 
 ```sh
 magpie plugin add npm:codex-bili-magpie-route
 ```
 
-也可从 GitHub 默认分支安装 Windows 版本：
-
-```powershell
-magpie plugin add github:hanyao94/magpie-codex-bili
-```
-
-也可以下载 [v0.1.15 源码 ZIP](https://github.com/hanyao94/magpie-codex-bili/archive/refs/tags/v0.1.15.zip)。试用 Windows 和 macOS 兼容性预览时，请下载或检出候选分支 `macos-compat-preview`，再按下方的本地文件夹方式安装。
-
 1. 确认 Codex 已配置 Magpie 的登录和自定义供应商。两处地址应为下表的直连形式，或已经通过 billion-context 接入。Magpie 监听 `127.0.0.1:3425`，共享代理监听 `127.0.0.1:8787`。
 2. 在 Magpie 的插件设置中选择从本地文件夹安装，选中包含 `package.json` 的项目根目录。也可以在终端执行 `magpie plugin add "<插件目录的绝对路径>"`。
-3. 打开 Magpie 侧栏的 **Codex 上下文压缩**。首次打开会启动仅监听 `127.0.0.1:3488` 的本地服务。该目录需要可写，以便插件把端口启动结果传给页面。插件使用 Magpie 提供的 Bun 运行环境。兼容性预览的原生 macOS 和 Windows 验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
+3. 打开 Magpie 侧栏的 **Codex 上下文压缩**。首次打开会启动仅监听 `127.0.0.1:3488` 的本地服务。该目录需要可写，以便插件把端口启动结果传给页面。插件使用 Magpie 提供的 Bun 运行环境。macOS 原生 WKWebView 和 Windows Edge 沙盒的验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
 
 Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 Magpie 用户配置即可继续使用。如果移动了目录，移除旧登记后选择新目录。
 
@@ -50,13 +42,17 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 ## Token 统计与阈值
 
-点击 **刷新** 会读取统计、线路和阈值。统计或阈值暂时读不到时，面板保留上次读取的值并提示重试。桌面插件重新启动后，已打开的面板仍可刷新。用于识别已打开页面的签名密钥存放在当前用户的本地应用数据目录。
+点击 **刷新** 会读取统计、线路和阈值。短时断线或统计请求失败时，面板保留上次读取的聊天明细和统计，读取恢复后按最近可核实请求重新排序。
 
-历史折叠统计只汇总 Codex 桌面端和 CLI 记录中的折叠账本次数。仅有保留折叠块的记录可能继承自同一个聊天，因此不计入汇总。代理记录包含历史数据，多个记录可对应同一个 Codex 聊天。直连 Magpie 的请求不会出现在 billion-context 的记录里。
+「Codex 聊天明细」每个原始聊天 ID 显示一行，包含本机标题、最近可核实请求、折叠次数、已折叠历史、多轮净节省和 API 折算。最近时间取归属已核实的代理记录中最新的 `lastSeen`。累计次数缺失时，面板显示保留的折叠块。`—` 表示缺少可用数值，`0` 表示已记录的零值。API 折算使用代理提供的估算，订阅账单另算。
 
-「当前会话」显示代理最近收到请求的 Codex Desktop 会话的折叠次数及节省估算。缺少累计次数时显示当前保留的折叠块。缺少完整节省数据时显示暂无估算。Magpie 无法得知 Codex 当前前台选中了哪个聊天。
+10 条以内直接显示全部。聊天较多时，可翻页或按标题、ID 搜索。刷新会保留搜索条件和仍有效的页码。标题重复时附短 ID。列表的搜索和分页不会改变历史合计。
 
-「历史统计」按转发日志中的原始聊天 ID 对 Codex Desktop 聊天去重，包含当前会话。插件检查默认代理日志和最近两份归档的末尾。缺失或互相矛盾的归属证据单独列出，不猜测聊天数。只有能对应到原始聊天 ID 且有完整账本的原始记录参与节省汇总，派生记录不重复汇总。明细图显示少发送的历史、缓存失效后重读及摘要占用。历史折叠统计还包含 Codex CLI 中带账本的记录。API 折算是估计，订阅账单另算。
+标题来自 `CODEX_HOME` 指定目录或 `~/.codex` 中的 `session_index.jsonl`。插件在索引末尾最多读取 4 MiB，只展示已核实路由归属的原始 ID 对应的标题，标题以纯文本显示，保留 200 个 Unicode 码点。单个标题缺失或索引不可用时，已核实的聊天可显示短 ID。索引可读时，未匹配的聊天只在历史覆盖数据中计数。
+
+历史统计使用当前代理日志及最近两份可读归档，每份最多读取末尾 12 MiB。归档支持 `<日志>.archive/<版本段>` 文件和 `<日志>.archive/<版本段>/<日志名>`。页面只接收已核实的聊天 ID、索引标题、数值和来源状态。
+
+历史净节省和 API 折算只汇总归属已核实且字段完整的原始账本。继承记录可提供最近请求时间。聊天已确认但同 ID 账本存在归属冲突时，该行标出「同 ID 代理账本原值，归属待核实，未纳入总计」。历史覆盖另显示无法核实归属的代理记录数量。折叠活动同时汇总已核实的桌面主记录和 CLI 的累计折叠次数。直连 Magpie 的请求由 Magpie 处理。
 
 折叠提醒阈值保存到共享代理的 `compress.nudgeGrowthTokens`。默认 50,000 tokens，页面优先显示本机配置。达到阈值时，代理会提醒模型考虑折叠。单独配置的分层阈值及高压规则仍适用。保存操作经 billion-context 的配置接口立即读回，可能影响使用同一默认值的其他客户端。
 
@@ -70,9 +66,13 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 ## 隔离验证
 
-在插件项目目录运行 `bun test`。用例覆盖接入、回退、代理离线、地址冲突、请求鉴权、端口占用、节省统计和阈值变更。
+在插件项目目录运行 `bun test`。测试覆盖两条聊天排序、原始 ID 去重、零值和缺失值、主账本归属冲突、有界索引与归档、统计请求失败后恢复，以及现有的线路、鉴权和阈值行为。
 
-从 GitHub 或本地文件夹分发。可运行 `npm pack --dry-run` 检查打包清单。候选分支在 GitHub Actions 上使用临时用户目录和模拟代理执行 Windows/macOS 回归，macOS 另用 AppKit 的原生 WKWebView 检查启动、服务重启与回跳。
+运行 `npm pack --pack-destination <临时目录>`，解包后将 `MAGPIE_PROBE_PACKAGE_DIR` 指向其中的 `package` 目录。`Desktop compatibility` 工作流在 Windows 上使用 Edge 沙盒，在 macOS 上使用 AppKit 承载的原生 WKWebView。两边复用 `checks/desktop-probe.mjs`，使用模拟代理和临时 Codex 配置，验证两条聊天、纯文本标题、排序、冲突提示、断线恢复以及零写入。
+
+Windows 探针使用隔离端口 `MAGPIE_PROBE_PORT=0`，可用 `MAGPIE_PLAYWRIGHT_MODULE` 指定 Playwright Core 的 `index.mjs`。macOS 探针把 `checks/wkwebview.swift` 编译为原生探针，然后将可执行文件路径传给 `bun checks/desktop-probe.mjs`。
+
+Windows 探针还使用 35 条聊天验证分页、跨页搜索、同名标题、索引缺失和过滤后页码回退。
 
 ## 许可证
 

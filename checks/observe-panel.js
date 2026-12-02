@@ -26,6 +26,33 @@
     };
 
     const text = (id) => document.getElementById(id)?.textContent?.trim();
+    const chatNodes = new WeakMap();
+    let nextChatNode = 0;
+
+    function inspectChats() {
+        return Array.from(document.querySelectorAll('#chat-list .chat-row'), (row) => {
+            let node = chatNodes.get(row);
+            if (node === undefined) {
+                node = ++nextChatNode;
+                chatNodes.set(row, node);
+            }
+
+            const value = (selector) => row.querySelector(selector).textContent;
+            const title = row.querySelector('.chat-title');
+            return {
+                node,
+                title: title.textContent,
+                titleElements: title.childElementCount,
+                lastSeen: row.querySelector('time').dateTime,
+                folds: value('.chat-folds'),
+                tokensSaved: value('.chat-context'),
+                netSaved: value('.chat-net'),
+                savedUsd: value('.chat-usd'),
+                ledgerNote: value('.chat-ledger-note'),
+            };
+        });
+    }
+
     let last = '';
     let drafted = false;
     function observe() {
@@ -45,6 +72,9 @@
             documentId,
             route,
             folds: text('stats-folds'),
+            net: text('stats-net'),
+            savingsStatus: text('stats-status'),
+            chats: inspectChats(),
             threshold,
             draft: input?.value,
             savingDisabled: document.querySelector('#threshold-save')?.disabled,

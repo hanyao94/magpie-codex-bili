@@ -2,7 +2,7 @@ name: Desktop compatibility
 
 on:
   push:
-    branches: [macos-compat-preview]
+    branches: [macos-compat-preview, codex-chat-stats-preview]
   workflow_dispatch:
 
 permissions:

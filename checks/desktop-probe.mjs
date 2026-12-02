@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile, readdir, rename, rm, cp } from 'node:fs/promises';
+import { appendFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -22,7 +22,18 @@ const fakeUser = join(probeRoot, 'user');
 const localData = join(fakeUser, 'local');
 const codex = join(fakeUser, '.codex');
 const runtime = join(plugin, 'page', '.runtime');
-const sessionId = '00000000-0000-0000-0000-000000000001';
+const firstId = '00000000-0000-0000-0000-000000000001';
+const secondId = '00000000-0000-0000-0000-000000000002';
+const firstAlias = 'first-inherited';
+const secondAlias = 'second-inherited';
+const firstTitle = '物流面板 <img src=x>';
+const secondTitle = '收货流程核对';
+const firstLastSeen = '2026-12-01T10:03:00.000Z';
+const initialSecondLastSeen = '2026-12-01T10:02:00.000Z';
+const updatedSecondLastSeen = '2026-12-01T10:04:00.000Z';
+const syntheticLog = join(probeRoot, 'synthetic-proxy.log');
+const versionArchive = join(syntheticLog + '.archive', '20261201T100000000-10-1');
+const indexFile = join(codex, 'session_index.jsonl');
 const config = Buffer.from([
     '\uFEFFmodel = "fixture-model"',
     'openai_base_url = "http://127.0.0.1:3425/backend-api/codex" # preserve bytes',
@@ -38,6 +49,9 @@ let pulse;
 let pendingAnnouncement;
 let port = Number(process.env.MAGPIE_PROBE_PORT ?? 3488);
 let foldCount = 4;
+let secondLastSeen = initialSecondLastSeen;
+let additionalSessions = [];
+let statisticsUnavailable = false;
 let threshold = 50_000;
 let closeBrowser;
 let nativeWindow;
@@ -68,6 +82,41 @@ async function waitFor(label, predicate, timeout = 20_000) {
     throw new Error('Timed out waiting for ' + label);
 }
 
+function routeLine(recordId, originalId) {
+    return '2026-12-01T10:00:00.000 [info] [sess=' + recordId + '] [v=probe]'
+        + ' [codex-responses-ws] [conn=1] [session="' + originalId
+        + '"] upstream send mode=full bytes=100\n';
+}
+
+function checkChats(chats, firstFolds, latestSecond, hasConflict) {
+    assert.equal(chats.length, 2);
+
+    const first = chats[latestSecond ? 1 : 0];
+    const second = chats[latestSecond ? 0 : 1];
+    assert.deepEqual(first, {
+        node: first.node,
+        title: firstTitle,
+        titleElements: 0,
+        lastSeen: firstLastSeen,
+        folds: String(firstFolds),
+        tokensSaved: '125 tokens',
+        netSaved: '少用 140 tokens',
+        savedUsd: '少花约 0.12 美元',
+        ledgerNote: '',
+    });
+    assert.deepEqual(second, {
+        node: second.node,
+        title: secondTitle,
+        titleElements: 0,
+        lastSeen: latestSecond ? updatedSecondLastSeen : initialSecondLastSeen,
+        folds: '12',
+        tokensSaved: '500 tokens',
+        netSaved: '多用 275 tokens',
+        savedUsd: '多花约 0.05 美元',
+        ledgerNote: hasConflict ? '同 ID 代理账本原值，归属待核实，未纳入总计。' : '',
+    });
+}
+
 async function fakeFetch(address, options) {
     const url = String(address);
     assert.equal(options?.method ?? 'GET', 'GET', 'unexpected write to simulated upstream');
@@ -76,13 +125,42 @@ async function fakeFetch(address, options) {
     }
 
     if (url === 'http://127.0.0.1:8787/__bili/sessions') {
-        return Response.json({ sessions: [{
-            id: sessionId,
+        if (statisticsUnavailable) {
+            return new Response(null, { status: 503 });
+        }
+
+        const first = {
+            id: firstId,
             clientHint: 'Codex Desktop/0.171',
             hasLedger: true,
+            grossSaved: 200,
+            repayCost: 50,
+            summaryCost: 10,
+            netSaved: 140,
+            tokensSaved: 125,
+            savedUsd: 0.12,
             foldCount,
-            lastSeen: Date.now(),
-        }] });
+            lastSeen: '2026-12-01T10:01:00.000Z',
+            title: 'Must not render a proxy title',
+        };
+        const second = {
+            ...first,
+            id: secondId,
+            grossSaved: 100,
+            repayCost: 350,
+            summaryCost: 25,
+            netSaved: -275,
+            tokensSaved: 500,
+            savedUsd: -0.05,
+            foldCount: 12,
+        };
+        return Response.json({ sessions: [
+            first,
+            second,
+            { ...first, id: firstAlias, lastSeen: firstLastSeen, foldCount: 99 },
+            { ...second, id: secondAlias, lastSeen: secondLastSeen, foldCount: 88 },
+            ...additionalSessions,
+        ] });
     }
 
     if (url === 'http://127.0.0.1:8787/__bili/health') {
@@ -126,7 +204,7 @@ async function startFixture(startRouteService, pageSecret) {
         pageSecret,
         fetcher: fakeFetch,
         home: fakeUser,
-        env: { LOCALAPPDATA: localData },
+        env: { LOCALAPPDATA: localData, CODEX_HOME: codex, ACP_LOG_FILE: syntheticLog },
     });
     port = service.address().port;
     const readyFile = join(runtime, 'startup-' + port + '.js');
@@ -267,7 +345,7 @@ async function runWindows() {
             await closeShell();
         }
     };
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     await context.addInitScript({ path: observer });
     const page = await context.newPage();
     page.on('console', (event) => report(event.text()));
@@ -288,6 +366,118 @@ async function runWindows() {
     }
 
     await page.goto(windowOrigin + '/', { waitUntil: 'domcontentloaded', timeout: 10_000 });
+    return page;
+}
+
+async function exerciseManyChats(page, originalIndex) {
+    const titles = new Map();
+    for (let sequence = 3; sequence <= 35; sequence += 1) {
+        const id = '00000000-0000-0000-0000-ab' + String(sequence).padStart(10, '0');
+        const title = sequence === 33 || sequence === 34 ? '同名核对' : '批次核对 ' + sequence;
+        titles.set(id, title);
+        const entry = {
+            id,
+            clientHint: 'Codex Desktop/0.171',
+            lastSeen: Date.parse('2026-12-01T09:00:00Z') - sequence * 60_000,
+        };
+        if (sequence === 4) {
+            additionalSessions.push({ ...entry, blocks: 2 });
+            continue;
+        }
+
+        const count = sequence === 3 ? 0 : 1;
+        const amount = sequence === 5 ? 0.001 : sequence === 6 ? -0.001 : 0;
+        additionalSessions.push({
+            ...entry, hasLedger: true, foldCount: count, tokensSaved: count * 100,
+            grossSaved: count * 100, netSaved: count * 100, repayCost: 0, summaryCost: 0, savedUsd: amount,
+        });
+    }
+
+    const localIndex = Array.from(titles, ([id, title]) => JSON.stringify({ id, thread_name: title }));
+    await writeFile(indexFile, [originalIndex, ...localIndex].join('\n'));
+    await appendFile(syntheticLog, Array.from(titles.keys(), (id) => routeLine(id, id)).join(''));
+
+    const frame = page.frameLocator('iframe');
+    const rows = frame.locator('#chat-list > li');
+    const next = frame.locator('#chat-next');
+    const search = frame.getByRole('searchbox', { name: '搜索聊天标题或 ID' });
+    const rawIds = () => rows.locator('.chat-title').evaluateAll((elements) => elements.map((element) => element.title));
+    const named = (name) => rows.filter({ has: frame.getByRole('heading', { name, exact: true }) });
+    const totals = () => frame.locator('#stats-folds, #stats-net, #stats-usd').allTextContents();
+    const targetId = additionalSessions.at(-1).id;
+
+    async function refresh() {
+        const result = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/savings'
+            && response.request().method() === 'GET', { timeout: 12_000 });
+        await frame.getByRole('button', { name: '刷新' }).click();
+        assert.equal((await result).status(), 200);
+        await frame.locator('#refresh:enabled').waitFor({ state: 'visible' });
+    }
+
+    await refresh();
+    await frame.getByText('共 35 条', { exact: true }).waitFor();
+    const allTotals = await totals();
+    assert.equal(await rows.count(), 10);
+    assert.equal(await frame.locator('#chat-previous').isDisabled(), true);
+    assert.equal(await named('批次核对 3').locator('.chat-folds').textContent(), '0');
+    assert.equal(await named('批次核对 3').locator('.chat-net').textContent(), '少用 0 tokens');
+    assert.equal(await named('批次核对 4').locator('.chat-folds-label').textContent(), '当前保留的折叠块');
+    assert.equal(await named('批次核对 4').locator('.chat-folds').textContent(), '2');
+    assert.equal(await named('批次核对 4').locator('.chat-net').textContent(), '—');
+    assert.equal(await named('批次核对 5').locator('.chat-usd').textContent(), '少花不到 0.01 美元');
+    assert.equal(await named('批次核对 6').locator('.chat-usd').textContent(), '多花不到 0.01 美元');
+
+    const discovered = await rawIds();
+    for (let pageNumber = 2; pageNumber <= 4; pageNumber += 1) {
+        await next.click();
+        const ids = await rawIds();
+        assert.equal(ids.length, pageNumber === 4 ? 5 : 10);
+        discovered.push(...ids);
+    }
+
+    assert.deepEqual(discovered, [secondId, firstId, ...titles.keys()]);
+    assert.equal(await next.isDisabled(), true);
+    await refresh();
+    assert.equal(await frame.locator('#chat-page').textContent(), '第 4 / 4 页');
+    await frame.locator('#chat-previous').click();
+    assert.deepEqual(await rawIds(), discovered.slice(20, 30));
+
+    await search.fill('批次核对');
+    await frame.getByText('匹配 31 条 · 共 35 条', { exact: true }).waitFor();
+    assert.equal(await frame.locator('#chat-page').textContent(), '第 1 / 4 页');
+    await search.fill('批次核对 35');
+    assert.deepEqual(await rawIds(), [targetId]);
+    await refresh();
+    assert.equal(await search.inputValue(), '批次核对 35');
+    assert.deepEqual(await rawIds(), [targetId]);
+    await search.fill('同名核对');
+    assert.equal(await rows.count(), 2);
+    assert.equal(new Set(await rows.locator('.chat-title').allTextContents()).size, 2);
+    await search.fill(targetId.toUpperCase());
+    assert.deepEqual(await rawIds(), [targetId]);
+    await search.fill('没有这个聊天');
+    await frame.getByText('没有匹配的聊天。', { exact: true }).waitFor();
+    assert.equal(await rows.count(), 0);
+    assert.deepEqual(await totals(), allTotals);
+    await search.fill('');
+    assert.equal(await rows.count(), 10);
+
+    await next.click();
+    await writeFile(indexFile, originalIndex);
+    await refresh();
+    await frame.getByText('共 2 条', { exact: true }).waitFor();
+    assert.deepEqual(await rawIds(), [secondId, firstId]);
+    assert.equal(await search.isVisible(), false);
+    assert.match(await frame.locator('#stats-coverage-note').textContent(), /33 个聊天未匹配本机索引/);
+
+    await rm(indexFile);
+    await refresh();
+    await frame.getByText('共 35 条', { exact: true }).waitFor();
+    const fallbackTitles = await rows.locator('.chat-title').allTextContents();
+    assert.equal(new Set(fallbackTitles).size, 10);
+    assert.ok(fallbackTitles.every((title) => title.startsWith('聊天 00000000…')));
+    await writeFile(indexFile, originalIndex);
+    console.log('35-chat pagination, search, missing and zero metrics, and short IDs passed');
 }
 
 function runNative() {
@@ -315,11 +505,17 @@ try {
     await mkdir(runtime, { recursive: true });
     await mkdir(codex, { recursive: true });
     await writeFile(join(codex, 'config.toml'), config);
-    const syntheticLog = join(probeRoot, 'synthetic-proxy.log');
-    const logLine = '2026-12-01T10:00:00.000 [info] [sess=' + sessionId + '] [v=probe]'
-        + ' [codex-responses-ws] [conn=1] [session="' + sessionId + '"] upstream send mode=full bytes=100\n';
-    await writeFile(syntheticLog, logLine);
-    process.env.ACP_LOG_FILE = syntheticLog;
+    const index = [
+        JSON.stringify({ id: firstId, thread_name: '旧标题' }),
+        '{损坏行',
+        JSON.stringify({ id: firstId, thread_name: firstTitle }),
+        JSON.stringify({ id: secondId, thread_name: secondTitle }),
+    ].join('\n');
+    await writeFile(indexFile, index);
+    await mkdir(versionArchive, { recursive: true });
+    await writeFile(syntheticLog, routeLine(firstId, firstId) + routeLine(firstAlias, firstId));
+    await writeFile(join(versionArchive, 'synthetic-proxy.log'),
+        routeLine(secondId, secondId) + routeLine(secondAlias, secondId));
 
     const { startRouteService } = await import(pathToFileURL(join(plugin, 'service.mjs')).href);
     const dataDirectory = isMac ? join(fakeUser, 'Library', 'Application Support') : localData;
@@ -331,44 +527,65 @@ try {
         console.log('launcher port rewritten only in the temporary test copy');
     }
 
+    let windowsPage;
     if (isMac) {
         runNative();
     } else {
-        await runWindows();
+        windowsPage = await runWindows();
     }
 
-    const initial = await waitFor('initial panel reads statistics and threshold', (value) => value.kind === 'panel'
-        && value.route === 'direct' && value.folds?.includes('共记录 4 次') && value.threshold?.includes('50,000')
+    const initial = await waitFor('initial panel shows two named chats and independent ledgers', (value) =>
+        value.kind === 'panel' && value.route === 'direct' && value.folds?.includes('共记录 16 次')
+        && value.net === '135' && value.threshold?.includes('50,000')
         && value.draft === '73000' && value.savingDisabled === false);
+    checkChats(initial.chats, 4, false, false);
     assert.equal(new URLSearchParams(new URL(initial.url).hash.slice(1)).get('launch'), launch);
 
     await stopFixture();
-    await waitFor('offline panel retains statistics and draft', (value) => value.kind === 'panel'
-        && value.documentId === initial.documentId && value.connection?.includes('自动重连')
-        && value.folds?.includes('共记录 4 次') && value.draft === '73000' && value.savingDisabled === true);
+    const offline = await waitFor('offline panel retains both chats and the draft', (value) =>
+        value.kind === 'panel' && value.documentId === initial.documentId && value.connection?.includes('自动重连')
+        && value.folds?.includes('共记录 16 次') && value.draft === '73000' && value.savingDisabled === true);
+    assert.deepEqual(offline.chats, initial.chats);
 
     foldCount = 7;
+    secondLastSeen = updatedSecondLastSeen;
     threshold = 60_000;
+    statisticsUnavailable = true;
     await startFixture(startRouteService, pageSecret);
-    await waitFor('listener restarts and refreshes while keeping the same draft', (value) => value.kind === 'panel'
-        && value.documentId === initial.documentId && value.route === 'direct' && value.folds?.includes('共记录 7 次')
-        && value.threshold?.includes('60,000') && value.draft === '73000'
-        && value.connection === '' && value.savingDisabled === false);
+    const failed = await waitFor('failed statistics GET retains both chats', (value) =>
+        value.kind === 'panel' && value.documentId === initial.documentId
+        && value.savingsStatus?.includes('统计刷新失败') && value.threshold?.includes('60,000'));
+    assert.deepEqual(failed.chats, initial.chats);
+
+    statisticsUnavailable = false;
+    const refreshed = await waitFor('statistics recovery reorders the two existing rows', (value) =>
+        value.kind === 'panel' && value.documentId === initial.documentId && value.route === 'direct'
+        && value.folds?.includes('共记录 19 次') && value.threshold?.includes('60,000')
+        && value.draft === '73000' && value.savingsStatus === '' && value.savingDisabled === false);
+    checkChats(refreshed.chats, 7, true, false);
+    assert.deepEqual(refreshed.chats.map(({ node }) => node), initial.chats.map(({ node }) => node).reverse());
 
     await stopFixture();
     await waitFor('long outage goes back to the original native launcher', (value) => value.kind === 'launcher'
         && value.documentId > initial.documentId && value.url === launch && value.startup, 30_000);
 
+    await appendFile(syntheticLog, routeLine(secondId, firstId));
     await startFixture(startRouteService, pageSecret);
-    const reopened = await waitFor('launcher reopens the panel after the long outage', (value) => value.kind === 'panel'
-        && value.documentId > initial.documentId && value.route === 'direct' && value.folds?.includes('共记录 7 次')
+    const reopened = await waitFor('reopened panel labels conflicting values and excludes them from totals', (value) =>
+        value.kind === 'panel' && value.documentId > initial.documentId && value.route === 'direct'
+        && value.folds?.includes('共记录 7 次') && value.net === '140'
         && value.threshold?.includes('60,000') && value.draft === '60000');
+    checkChats(reopened.chats, 7, true, true);
     assert.equal(new URLSearchParams(new URL(reopened.url).hash.slice(1)).get('launch'), launch);
+    if (windowsPage) {
+        await exerciseManyChats(windowsPage, index);
+    }
 
     assert.deepEqual(apiPosts, [], 'the loopback service must not receive a POST');
     const browserPosts = messages.filter((value) => value.kind === 'fetch-post');
     assert.deepEqual(browserPosts, [], 'the browser must not attempt a fetch POST');
     assert.deepEqual(await readFile(join(codex, 'config.toml')), config);
+    assert.equal(await readFile(indexFile, 'utf8'), index);
     const artifacts = await readdir(join(dataDirectory, 'CodexBiliMagpieRoute'));
     assert.deepEqual(artifacts, ['panel-signing.key']);
     console.log('read-only recovery passed: zero POST, original Codex bytes, only a signing key');
