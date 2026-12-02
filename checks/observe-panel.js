@@ -13,6 +13,18 @@
         }
     };
 
+    const originalFetch = window.fetch;
+    window.fetch = function (...args) {
+        const [input, options] = args;
+        const request = input instanceof Request ? input : undefined;
+        const method = options?.method ?? request?.method ?? 'GET';
+        if (String(method).toUpperCase() === 'POST') {
+            report({ kind: 'fetch-post', url: request?.url ?? String(input) });
+        }
+
+        return Reflect.apply(originalFetch, this, args);
+    };
+
     const text = (id) => document.getElementById(id)?.textContent?.trim();
     let last = '';
     let drafted = false;

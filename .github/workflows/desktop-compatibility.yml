@@ -27,9 +27,23 @@ jobs:
         with:
           bun-version: '1.4.4'
       - name: Run plugin tests and check the distribution
+        shell: pwsh
         run: |
           bun test
-          npm pack --dry-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $distribution = Join-Path $env:RUNNER_TEMP 'plugin-distribution'
+          New-Item -ItemType Directory -Path $distribution -Force | Out-Null
+          $packResult = npm pack --json --pack-destination $distribution
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pack = $packResult | ConvertFrom-Json
+          $archive = Join-Path $distribution $pack.filename
+          tar -xzf $archive -C $distribution
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packageDirectory = Join-Path $distribution 'package'
+          if (!(Test-Path (Join-Path $packageDirectory 'package.json') -PathType Leaf)) {
+              throw 'The plugin archive did not contain its manifest.'
+          }
+          "MAGPIE_PROBE_PACKAGE_DIR=$packageDirectory" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Exercise the native WKWebView
         if: runner.os == 'macOS'
         shell: bash

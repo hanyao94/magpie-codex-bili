@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, writeFile, readdir, rename, rm, cp } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -7,8 +7,10 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
+import { promisify } from 'node:util';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
+const packageDirectory = process.env.MAGPIE_PROBE_PACKAGE_DIR || repository;
 const observer = fileURLToPath(new URL('./observe-panel.js', import.meta.url));
 const isMac = process.platform === 'darwin';
 const windowOrigin = isMac ? 'wails://localhost' : 'http://wails.localhost';
@@ -30,10 +32,10 @@ const config = Buffer.from([
     '',
 ].join('\r\n'));
 const apiPosts = [];
-const browserPosts = [];
 const messages = [];
 let service;
 let pulse;
+let pendingAnnouncement;
 let port = Number(process.env.MAGPIE_PROBE_PORT ?? 3488);
 let foldCount = 4;
 let threshold = 50_000;
@@ -94,6 +96,30 @@ async function fakeFetch(address, options) {
     assert.fail('unexpected fetch in isolated proxy fixture ' + url);
 }
 
+async function loadIsolatedPageSecret(dataDirectory) {
+    const entry = pathToFileURL(join(plugin, 'index.mjs')).href;
+    const keyFile = join(dataDirectory, 'CodexBiliMagpieRoute', 'panel-signing.key');
+    const script = `
+        import assert from 'node:assert/strict';
+        import { readFile } from 'node:fs/promises';
+        import { homedir } from 'node:os';
+
+        const [, entry, expectedHome, keyFile] = process.argv;
+        assert.equal(homedir(), expectedHome, 'Bun child must resolve the isolated home');
+
+        const { loadDesktopPageSecret } = await import(entry);
+        const firstKey = await loadDesktopPageSecret();
+        assert.equal(firstKey.length, 32);
+        assert.deepEqual(await readFile(keyFile), firstKey, 'the default signing key must use the platform directory');
+        assert.deepEqual(await loadDesktopPageSecret(), firstKey, 'the default signing key must be reused');
+    `;
+    await promisify(execFile)(process.execPath, ['--eval', script, '--', entry, fakeUser, keyFile], {
+        env: { ...process.env, HOME: fakeUser, USERPROFILE: fakeUser, LOCALAPPDATA: localData, CODEX_HOME: codex },
+    });
+    console.log('default signing key location and reuse passed');
+    return await readFile(keyFile);
+}
+
 async function startFixture(startRouteService, pageSecret) {
     service = await startRouteService({
         port,
@@ -131,12 +157,20 @@ async function startFixture(startRouteService, pageSecret) {
     }
 
     await announce();
-    pulse = setInterval(() => announce().catch((error) => console.error(error)), 800);
+    pulse = setInterval(() => {
+        pendingAnnouncement ??= announce()
+            .catch((error) => console.error(error))
+            .finally(() => {
+                pendingAnnouncement = undefined;
+            });
+    }, 800);
     console.log('isolated loopback service listening on ' + port);
 }
 
 async function stopFixture() {
     clearInterval(pulse);
+    await pendingAnnouncement;
+
     if (service) {
         const listener = service;
         service = undefined;
@@ -226,7 +260,6 @@ async function runWindows() {
         ],
     });
     const closeShell = closeBrowser;
-    const context = await browser.newContext();
     closeBrowser = async () => {
         try {
             await browser.close();
@@ -234,22 +267,20 @@ async function runWindows() {
             await closeShell();
         }
     };
+    const context = await browser.newContext();
     await context.addInitScript({ path: observer });
     const page = await context.newPage();
     page.on('console', (event) => report(event.text()));
     page.on('pageerror', (error) => console.error(error));
     page.on('requestfailed', (request) => console.error(request.method(), request.url(), request.failure()));
-    page.on('request', (request) => {
-        if (request.method() === 'POST') {
-            browserPosts.push(request.url());
-        }
-    });
     const screenshot = process.env.MAGPIE_PROBE_SCREENSHOT;
     if (screenshot) {
         const closeWindows = closeBrowser;
         closeBrowser = async () => {
             try {
                 await page.screenshot({ path: screenshot, timeout: 5_000 });
+            } catch (error) {
+                console.warn('Optional Edge screenshot failed:', error.message);
             } finally {
                 await closeWindows();
             }
@@ -274,11 +305,11 @@ function runNative() {
 }
 
 try {
-    const manifest = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8'));
+    const manifest = JSON.parse(await readFile(join(packageDirectory, 'package.json'), 'utf8'));
     for (const file of manifest.files) {
         const target = join(plugin, file);
         await mkdir(dirname(target), { recursive: true });
-        await cp(join(repository, file), target);
+        await cp(join(packageDirectory, file), target);
     }
 
     await mkdir(runtime, { recursive: true });
@@ -290,10 +321,9 @@ try {
     await writeFile(syntheticLog, logLine);
     process.env.ACP_LOG_FILE = syntheticLog;
 
-    const { loadDesktopPageSecret } = await import(pathToFileURL(join(plugin, 'index.mjs')).href);
     const { startRouteService } = await import(pathToFileURL(join(plugin, 'service.mjs')).href);
     const dataDirectory = isMac ? join(fakeUser, 'Library', 'Application Support') : localData;
-    const pageSecret = await loadDesktopPageSecret(dataDirectory);
+    const pageSecret = await loadIsolatedPageSecret(dataDirectory);
     await startFixture(startRouteService, pageSecret);
     if (port !== 3488) {
         const boot = join(plugin, 'page', 'boot.js');
@@ -336,7 +366,8 @@ try {
     assert.equal(new URLSearchParams(new URL(reopened.url).hash.slice(1)).get('launch'), launch);
 
     assert.deepEqual(apiPosts, [], 'the loopback service must not receive a POST');
-    assert.deepEqual(browserPosts, [], 'the chromium browser must not send a POST');
+    const browserPosts = messages.filter((value) => value.kind === 'fetch-post');
+    assert.deepEqual(browserPosts, [], 'the browser must not attempt a fetch POST');
     assert.deepEqual(await readFile(join(codex, 'config.toml')), config);
     const artifacts = await readdir(join(dataDirectory, 'CodexBiliMagpieRoute'));
     assert.deepEqual(artifacts, ['panel-signing.key']);

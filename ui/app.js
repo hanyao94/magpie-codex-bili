@@ -36,7 +36,7 @@ const onlineInterval = 4000;
 const recoveryInterval = 2000;
 const launchAfter = 15000;
 const launchFromFragment = new URLSearchParams(location.hash.slice(1)).get('launch');
-const launchUrl = desktopLaunchUrl(launchFromFragment);
+const launchUrl = typeof desktopLaunchUrl === 'function' ? desktopLaunchUrl(launchFromFragment) : null;
 const serviceVersionPattern = /^codex-bili-magpie-route\/panel-v[1-9][0-9]*$/;
 const serviceInstancePattern = /^[0-9a-f]{32}$/;
 

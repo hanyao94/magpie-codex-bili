@@ -2,7 +2,6 @@ const startup = document.querySelector('#startup');
 const retry = document.querySelector('#retry');
 const startedAt = Date.now();
 const deadline = startedAt + 15000;
-const launchUrl = desktopLaunchUrl(location.href);
 const bridgeWait = 5000;
 
 function showFailure(message) {
@@ -11,7 +10,13 @@ function showFailure(message) {
 }
 
 async function openRoutePage() {
+    if (typeof desktopLaunchUrl !== 'function') {
+        showFailure('未能载入启动脚本，请重试。');
+        return;
+    }
+
     // The native launch document can have an opaque effective origin in the sandbox.
+    const launchUrl = desktopLaunchUrl(location.href);
     if (!launchUrl) {
         startup.textContent = '此页面仅支持 Windows 和 macOS 的 Magpie 桌面版。';
         return;
@@ -33,10 +38,10 @@ async function openRoutePage() {
             clearTimeout(timeout);
         }
     }
-    checkStartup();
+    checkStartup(launchUrl);
 }
 
-function checkStartup() {
+function checkStartup(launchUrl) {
     const state = document.createElement('script');
     // Clear the previous sample so a failed load cannot look like a fresh signal.
     window.codexBiliStartup = null;
@@ -47,7 +52,7 @@ function checkStartup() {
             showFailure(message ?? '路由服务尚未就绪，正在自动重试。');
         }
 
-        setTimeout(checkStartup, timedOut ? 2000 : 400);
+        setTimeout(() => checkStartup(launchUrl), timedOut ? 2000 : 400);
     }
 
     state.addEventListener('error', () => {
