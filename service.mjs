@@ -12,7 +12,7 @@ const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v19';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v20';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
     { path: '/app.js?v=16', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },

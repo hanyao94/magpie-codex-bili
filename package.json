@@ -1,6 +1,6 @@
 {
   "name": "codex-bili-magpie-route",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "license": "MIT",
   "repository": "github:hanyao94/magpie-codex-bili",
   "description": "在 Windows 和 macOS Magpie 中管理 Codex 的 billion-context 路由",

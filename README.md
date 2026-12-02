@@ -54,7 +54,7 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 聊天归属核对使用当前代理日志及最近两份可读归档，每份最多读取末尾 12 MiB。归档支持 `<日志>.archive/<版本段>` 文件和 `<日志>.archive/<版本段>/<日志名>`。页面只接收已核实的聊天 ID、索引标题、数值和来源状态。
 
-继承记录可提供最近请求时间。聊天已确认但同 ID 账本存在归属冲突时，该行保留代理原值并标出「归属待核实，未计入汇总」。缺少完整账本的行也标出排除原因。代理覆盖范围另显示无法核实归属的代理记录数量。CLI 账本排除在桌面聊天汇总范围之外。直连 Magpie 的请求由 Magpie 处理。
+继承记录可提供最近请求时间。同 ID 账本有已完成且有用量的同 ID 请求时，归属核对会忽略已配对完成、输入和输出用量均为零的交叉转发。重新判定交叉转发时，必须在同一可读日志段内核对完整的连接打开记录、调试级握手、发送记录、发送诊断和完成诊断。聊天已确认但同 ID 账本存在归属冲突时，该行保留代理原值并标出「归属待核实，未计入汇总」。缺少完整账本的行也标出排除原因。代理覆盖范围另显示无法核实归属的代理记录数量。CLI 账本排除在桌面聊天汇总范围之外。直连 Magpie 的请求由 Magpie 处理。
 
 折叠提醒阈值保存到共享代理的 `compress.nudgeGrowthTokens`。默认 50,000 tokens，页面优先显示本机配置。达到阈值时，代理会提醒模型考虑折叠。单独配置的分层阈值及高压规则仍适用。保存操作经 billion-context 的配置接口立即读回，可能影响使用同一默认值的其他客户端。
 
@@ -70,7 +70,7 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 在插件项目目录运行 `bun test`。测试覆盖明细和汇总共用计入口径、原始 ID 去重、主账本归属冲突、零值与可选字段覆盖、CLI 与未列出账本排除、有界索引与归档，以及统计恢复、线路、鉴权和阈值行为。
 
-运行 `npm pack --pack-destination <临时目录>`，解包后将 `MAGPIE_PROBE_PACKAGE_DIR` 指向其中的 `package` 目录。`Desktop compatibility` 工作流在 Windows 上使用 Edge 沙盒，在 macOS 上使用 AppKit 承载的原生 WKWebView。两边复用 `checks/desktop-probe.mjs`，使用模拟代理、临时 Codex 配置及代理日志归档，验证两条聊天逐项对账、冲突排除、纯文本标题、排序、统计和服务恢复，以及零 POST 和 Codex 配置字节核对。
+运行 `npm pack --pack-destination <临时目录>`，解包后将 `MAGPIE_PROBE_PACKAGE_DIR` 指向其中的 `package` 目录。`Desktop compatibility` 工作流在 Windows 上使用 Edge 沙盒，在 macOS 上使用 AppKit 承载的原生 WKWebView。两边复用 `checks/desktop-probe.mjs`，使用模拟代理、临时 Codex 配置及代理日志归档，验证两条聊天逐项对账、已核实的零用量交叉转发、冲突排除、纯文本标题、排序、统计和服务恢复，以及零 POST 和 Codex 配置字节核对。
 
 Windows 探针使用隔离端口 `MAGPIE_PROBE_PORT=0`，可用 `MAGPIE_PLAYWRIGHT_MODULE` 指定 Playwright Core 的 `index.mjs`。macOS 探针把 `checks/wkwebview.swift` 编译为原生探针，然后将可执行文件路径传给 `bun checks/desktop-probe.mjs`。
 

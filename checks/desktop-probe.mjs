@@ -82,10 +82,36 @@ async function waitFor(label, predicate, timeout = 20_000) {
     throw new Error('Timed out waiting for ' + label);
 }
 
-function routeLine(recordId, originalId) {
-    return '2026-12-01T10:00:00.000 [info] [sess=' + recordId + '] [v=probe]'
-        + ' [codex-responses-ws] [conn=1] [session="' + originalId
-        + '"] upstream send mode=full bytes=100\n';
+function socketLine(recordId, originalId, outerId, level, message) {
+    const record = recordId === null ? '' : ' [sess=' + recordId + ']';
+    return '2026-12-01T10:00:00.000 [' + level + ']' + record + ' [v=0.1.218]'
+        + ' [codex-responses-ws] [conn=' + outerId + '] [session="' + originalId + '"] ' + message + '\n';
+}
+
+function routeLine(recordId, originalId, outerId = 1) {
+    return socketLine(recordId, originalId, outerId, 'info', 'upstream send mode=full bytes=100');
+}
+
+function completedRoute(recordId, originalId, outerId, inputTokens) {
+    const request = { connection: 1, send: 1 };
+    const sent = JSON.stringify({ ...request, phase: 'send', mode: 'full' });
+    const terminal = JSON.stringify({
+        ...request,
+        phase: 'terminal',
+        event: 'response.completed',
+        usage_present: true,
+        input_tokens_present: true,
+        input_tokens: inputTokens,
+        output_tokens_present: true,
+        output_tokens: 0,
+    });
+    return [
+        socketLine(null, originalId, outerId, 'info', 'Responses socket connected (ACP request pipeline)'),
+        socketLine(recordId, originalId, outerId, 'debug', 'upstream connected phase=handshake'),
+        routeLine(recordId, originalId, outerId),
+        socketLine(recordId, originalId, outerId, 'debug', 'upstream cache-diagnostic ' + sent),
+        socketLine(recordId, originalId, outerId, 'debug', 'upstream cache-diagnostic ' + terminal),
+    ].join('');
 }
 
 function checkChats(chats, firstFolds, latestSecond, hasConflict) {
@@ -622,9 +648,10 @@ try {
     ].join('\n');
     await writeFile(indexFile, index);
     await mkdir(versionArchive, { recursive: true });
-    await writeFile(syntheticLog, routeLine(firstId, firstId) + routeLine(firstAlias, firstId));
+    await writeFile(syntheticLog, completedRoute(firstId, firstId, 1, 45)
+        + routeLine(firstAlias, firstId) + completedRoute(secondId, firstId, 2, 0));
     await writeFile(join(versionArchive, 'synthetic-proxy.log'),
-        routeLine(secondId, secondId) + routeLine(secondAlias, secondId));
+        completedRoute(secondId, secondId, 1, 79) + routeLine(secondAlias, secondId));
 
     const { startRouteService } = await import(pathToFileURL(join(plugin, 'service.mjs')).href);
     const dataDirectory = isMac ? join(fakeUser, 'Library', 'Application Support') : localData;
@@ -643,7 +670,7 @@ try {
         windowsPage = await runWindows();
     }
 
-    const initial = await waitFor('initial panel summarizes both indexed chats from the route archive', (value) =>
+    const initial = await waitFor('initial panel includes both indexed chats after a zero-usage crossing', (value) =>
         value.kind === 'panel' && value.route === 'direct' && value.savings?.folds === '16'
         && value.savings.net === '135' && value.threshold?.includes('50,000')
         && value.draft === '73000' && value.savingDisabled === false);

@@ -21,10 +21,47 @@ async function temporaryDirectory(context) {
     return directory;
 }
 
-function routeLine(recordId, originalId) {
-    return "2026-12-01T04:12:56.333 [info] [sess=" + recordId
-        + "] [v=0.1.218] [codex-responses-ws] [conn=3] [session=\"" + originalId
-        + "\"] upstream send mode=full bytes=1600\n";
+function socketLine(level, message, { recordId, originalId, outerId = 3, version = '0.1.218' }) {
+    const record = recordId === undefined ? '' : ' [sess=' + recordId + ']';
+    const session = ' [session="' + originalId + '"] ';
+    return '2026-12-01T04:12:56.333 [' + level + ']' + record + ' [v=' + version + ']'
+        + ' [codex-responses-ws] [conn=' + outerId + ']' + session + message + '\n';
+}
+
+function routeLine(recordId, originalId, { mode = 'full', ...options } = {}) {
+    return socketLine('info', 'upstream send mode=' + mode + ' bytes=1600', { ...options, recordId, originalId });
+}
+
+function cacheLine(scope, payload) {
+    return socketLine('debug', 'upstream cache-diagnostic ' + JSON.stringify(payload), scope);
+}
+
+function routeRequest(recordId, originalId, options = {}) {
+    const { outerId, connection = 1, send = 1, mode = 'full', handshakeRecordId = recordId, usage } = options;
+    const scope = { recordId, originalId, outerId };
+    const socket = { ...scope, recordId: undefined };
+    return {
+        open: socketLine('info', 'Responses socket connected (ACP request pipeline)', socket),
+        handshake: socketLine('debug', 'upstream connected phase=handshake', { ...scope, recordId: handshakeRecordId }),
+        send: routeLine(recordId, originalId, { outerId, mode }),
+        sendDiagnostic: cacheLine(scope, { phase: 'send', connection, send, mode }),
+        terminal: cacheLine(scope, {
+            phase: 'terminal',
+            connection,
+            send,
+            event: 'response.completed',
+            usage_present: true,
+            input_tokens_present: true,
+            input_tokens: 0,
+            output_tokens_present: true,
+            output_tokens: 0,
+            ...usage,
+        }),
+    };
+}
+
+function requestLog(request) {
+    return Object.values(request).join('');
 }
 
 test('savings use only measured Codex Desktop ledgers and retain a negative net', () => {
@@ -313,6 +350,242 @@ test('confirmed chats retain conflicted same-ID values without counting them in 
     assert.equal(unmatched.foldedHistory, null);
     assert.equal(unmatched.apiEstimate, null);
     assert.deepEqual(summarizeDesktopSessions(records, new Map(), index).chats, []);
+});
+
+test('savings GET includes both original ledgers after six verified zero-usage crossings', async (context) => {
+    const home = await temporaryDirectory(context);
+    const log = join(home, 'proxy.log');
+    const archive = log + '.archive';
+    const ledgers = [
+        {
+            id: FIRST_CHAT,
+            clientHint: 'Codex Desktop/0.171',
+            hasLedger: true,
+            grossSaved: 200,
+            repayCost: 50,
+            summaryCost: 10,
+            foldCount: 45,
+            netSaved: 140,
+            tokensSaved: 125,
+            savedUsd: 0.12,
+            lastSeen: 1000,
+        },
+        {
+            id: SECOND_CHAT,
+            clientHint: 'Codex Desktop/0.171',
+            hasLedger: true,
+            grossSaved: 100,
+            repayCost: 350,
+            summaryCost: 25,
+            foldCount: 79,
+            netSaved: -275,
+            tokensSaved: 500,
+            savedUsd: -0.05,
+            lastSeen: 2000,
+        },
+    ];
+    const alias = { ...ledgers[0], id: 'inherited-first', foldCount: 500, netSaved: 2000 };
+    const ownFirst = routeRequest(FIRST_CHAT, FIRST_CHAT, { usage: { input_tokens: 45 } });
+    const ownSecond = routeRequest(SECOND_CHAT, SECOND_CHAT, { mode: 'delta', usage: { output_tokens: 79 } });
+    const crossed = Array.from({ length: 6 }, (_, index) => {
+        return requestLog(routeRequest(SECOND_CHAT, FIRST_CHAT, { outerId: index + 1, handshakeRecordId: FIRST_CHAT }));
+    });
+    const inherited = routeRequest(alias.id, FIRST_CHAT, { outerId: 6, send: 2, usage: { input_tokens: 9 } });
+    // The terminal's inherited header may still name the record from the previous send.
+    const inheritedTerminal = inherited.terminal.replace('[sess=' + alias.id + ']', '[sess=' + SECOND_CHAT + ']');
+    const inheritedLog = inherited.send + inherited.sendDiagnostic + inheritedTerminal;
+    const lines = requestLog(ownFirst) + crossed.join('') + inheritedLog;
+    await mkdir(archive);
+    await writeFile(log, lines.replaceAll('\n', '\r\n'));
+    await writeFile(join(archive, '20261201T100000000-10-1'), requestLog(ownSecond));
+    await writeFile(join(home, 'session_index.jsonl'), [
+        JSON.stringify({ id: FIRST_CHAT, thread_name: '\u7B2C\u4E00\u6761\u804A\u5929' }),
+        JSON.stringify({ id: SECOND_CHAT, thread_name: '\u7B2C\u4E8C\u6761\u804A\u5929' }),
+    ].join('\n'));
+
+    const client = createBiliClient(async () => Response.json({ sessions: [...ledgers, alias] }), undefined, {
+        home,
+        env: { CODEX_HOME: home, ACP_LOG_FILE: log },
+    });
+    const result = await client.savings();
+
+    assert.deepEqual(result.chats.map(({ title, folds, summaryStatus }) => [title, folds.count, summaryStatus]), [
+        ['\u7B2C\u4E8C\u6761\u804A\u5929', 79, 'included'],
+        ['\u7B2C\u4E00\u6761\u804A\u5929', 45, 'included'],
+    ]);
+    assert.equal(result.measuredCount, 2);
+    assert.deepEqual(result.totals, {
+        grossSaved: 300,
+        netSaved: -135,
+        repayCost: 400,
+        summaryCost: 35,
+        foldCount: 124,
+    });
+    assert.deepEqual(result.foldedHistory, { tokens: 625, sessionCount: 2 });
+    assert.deepEqual(result.apiEstimate, { usd: 0.07, sessionCount: 2 });
+});
+
+test('crossings without one strictly matched zero-usage completion remain disputed', async (context) => {
+    const scope = { recordId: SECOND_CHAT, originalId: FIRST_CHAT };
+    const known = new Set([SECOND_CHAT]);
+    const own = requestLog(routeRequest(SECOND_CHAT, SECOND_CHAT, { usage: { input_tokens: 1 } }));
+    const valid = routeRequest(SECOND_CHAT, FIRST_CHAT);
+    const otherValid = requestLog(routeRequest(SECOND_CHAT, FIRST_CHAT, { outerId: 2 }));
+    const malformed = socketLine('debug', 'upstream cache-diagnostic {"phase":"terminal"', scope);
+    const withoutRecord = (line) => line.replace(' [sess=' + SECOND_CHAT + ']', '');
+    const requests = [
+        ['nonzero input', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { input_tokens: 1 } })],
+        ['nonzero output in a delta', routeRequest(SECOND_CHAT, FIRST_CHAT, {
+            mode: 'delta',
+            usage: { output_tokens: 1 },
+        })],
+        ['failed completion', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { event: 'response.failed' } })],
+        ['missing usage flag', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { usage_present: undefined } })],
+        ['missing input flag', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { input_tokens_present: undefined } })],
+        ['missing output flag', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { output_tokens_present: undefined } })],
+        ['input not present', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { input_tokens_present: false } })],
+        ['missing output', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { output_tokens: undefined } })],
+        ['nonnumeric input', routeRequest(SECOND_CHAT, FIRST_CHAT, { usage: { input_tokens: '0' } })],
+        ['missing send diagnostic', { ...valid, sendDiagnostic: '' }],
+        ['missing terminal', { ...valid, terminal: '' }],
+        ['malformed diagnostic', { ...valid, terminal: malformed }],
+        ['malformed diagnostic after completion', { ...valid, terminal: valid.terminal + malformed }],
+        ['unkeyable diagnostic without a record after completion', {
+            ...valid,
+            terminal: valid.terminal + withoutRecord(malformed),
+        }],
+        ['send diagnostic without a record', { ...valid, sendDiagnostic: withoutRecord(valid.sendDiagnostic) }],
+        ['terminal diagnostic without a record', { ...valid, terminal: withoutRecord(valid.terminal) }],
+        ['zero inner connection number', routeRequest(SECOND_CHAT, FIRST_CHAT, { connection: 0 })],
+        ['negative send number', routeRequest(SECOND_CHAT, FIRST_CHAT, { send: -1 })],
+        ['fractional inner connection number', routeRequest(SECOND_CHAT, FIRST_CHAT, { connection: 1.5 })],
+        ['unsafe send number', routeRequest(SECOND_CHAT, FIRST_CHAT, { send: Number.MAX_SAFE_INTEGER + 1 })],
+        ['text send number', routeRequest(SECOND_CHAT, FIRST_CHAT, { send: '1' })],
+        ['duplicate send', { ...valid, sendDiagnostic: valid.sendDiagnostic.repeat(2) }],
+        ['duplicate terminal', { ...valid, terminal: valid.terminal.repeat(2) }],
+        ['missing handshake', { ...valid, handshake: '' }],
+        ['missing outer open', { ...valid, open: '' }],
+        ['nonadjacent send diagnostic', { ...valid, sendDiagnostic: 'interleaved log line\n' + valid.sendDiagnostic }],
+        ['diagnostic mode mismatch', { ...valid, sendDiagnostic: valid.sendDiagnostic.replace('"full"', '"delta"') }],
+        ['terminal version mismatch', { ...valid, terminal: valid.terminal.replace('[v=0.1.218]', '[v=0.1.217]') }],
+        ['terminal original mismatch', { ...valid, terminal: valid.terminal.replace(FIRST_CHAT, UNINDEXED_CHAT) }],
+        ['terminal record mismatch', { ...valid, terminal: valid.terminal.replace(SECOND_CHAT, 'other-record') }],
+        ['terminal outer connection mismatch', { ...valid, terminal: valid.terminal.replace('[conn=3]', '[conn=9]') }],
+        ['terminal inner connection mismatch', {
+            ...valid,
+            terminal: valid.terminal.replace('"connection":1', '"connection":2'),
+        }],
+        ['terminal send mismatch', { ...valid, terminal: valid.terminal.replace('"send":1', '"send":2') }],
+    ];
+
+    for (const [label, request] of requests) {
+        await context.test(label, () => {
+            const logs = [own + otherValid + requestLog(request)];
+            assert.deepEqual(collectCodexRouteEvidence(logs, known), new Map([[SECOND_CHAT, null]]));
+        });
+    }
+
+    const zeroSameId = requestLog(routeRequest(SECOND_CHAT, SECOND_CHAT));
+    const legacySameId = routeLine(SECOND_CHAT, SECOND_CHAT);
+    const neverVerified = [
+        ['zero same-ID use', zeroSameId],
+        ['legacy same-ID send', legacySameId],
+        ['positive use under a different ID', requestLog(
+            routeRequest(SECOND_CHAT, UNINDEXED_CHAT, { usage: { input_tokens: 1 } }),
+        )],
+    ];
+    for (const [label, log] of neverVerified) {
+        await context.test(label, () => {
+            assert.deepEqual(collectCodexRouteEvidence([log + otherValid], known), new Map([[SECOND_CHAT, null]]));
+        });
+    }
+
+    const invalidTokenCounts = [
+        ['negative', -1],
+        ['fractional', 0.5],
+        ['unsafe', Number.MAX_SAFE_INTEGER + 1],
+        ['string', '5'],
+        ['null', null],
+        ['missing', undefined],
+    ];
+    for (const [label, inputTokens] of invalidTokenCounts) {
+        await context.test(label + ' input in the sole same-ID anchor', () => {
+            const invalidOwn = routeRequest(SECOND_CHAT, SECOND_CHAT, {
+                usage: { input_tokens: inputTokens, output_tokens: 5 },
+            });
+            const logs = [requestLog(invalidOwn) + otherValid];
+            assert.deepEqual(collectCodexRouteEvidence(logs, known), new Map([[SECOND_CHAT, null]]));
+        });
+    }
+});
+
+test('proof is isolated from prior file, closed socket and reused connection numbers', () => {
+    const known = new Set([SECOND_CHAT]);
+    const own = requestLog(routeRequest(SECOND_CHAT, SECOND_CHAT, { usage: { input_tokens: 1 } }));
+    const { terminal, ...start } = routeRequest(SECOND_CHAT, FIRST_CHAT);
+    const crossing = requestLog(start);
+    const closed = socketLine('debug', 'client closed phase=active close_code=1001', { originalId: FIRST_CHAT });
+    const invalid = [
+        [own + crossing, terminal],
+        [own + crossing + closed + terminal],
+        [own + crossing + start.open + start.handshake + terminal],
+        [own + crossing + start.handshake + terminal],
+    ];
+
+    for (const logs of invalid) {
+        assert.deepEqual(collectCodexRouteEvidence(logs, known), new Map([[SECOND_CHAT, null]]));
+    }
+
+    const orphanBeforeSend = own + start.open + start.handshake + terminal + start.send + start.sendDiagnostic;
+    assert.deepEqual(collectCodexRouteEvidence([orphanBeforeSend], known), new Map([[SECOND_CHAT, null]]));
+    const completed = collectCodexRouteEvidence([orphanBeforeSend + terminal], known);
+    assert.deepEqual(completed, new Map([[SECOND_CHAT, SECOND_CHAT]]));
+});
+
+test('each observed handshake verifies one advancing inner connection generation', () => {
+    const known = new Set([SECOND_CHAT]);
+    const own = requestLog(routeRequest(SECOND_CHAT, SECOND_CHAT, { usage: { input_tokens: 1 } }));
+    const crossing = routeRequest(SECOND_CHAT, FIRST_CHAT);
+    const firstGeneration = own + requestLog(crossing);
+    const next = routeRequest(SECOND_CHAT, FIRST_CHAT, { connection: 2 });
+    const reuse = routeRequest(SECOND_CHAT, FIRST_CHAT, { connection: 1, send: 2 });
+    const nextSend = next.send + next.sendDiagnostic + next.terminal;
+    const malformedLate = socketLine('debug', 'upstream cache-diagnostic {', { originalId: FIRST_CHAT });
+
+    const reconnected = firstGeneration + next.handshake + crossing.terminal + nextSend;
+    assert.deepEqual(collectCodexRouteEvidence([reconnected], known), new Map([[SECOND_CHAT, SECOND_CHAT]]));
+    const malformedAfterReconnect = firstGeneration + next.handshake + malformedLate;
+    const olderEvidence = collectCodexRouteEvidence([malformedAfterReconnect], known);
+    assert.deepEqual(olderEvidence, new Map([[SECOND_CHAT, SECOND_CHAT]]));
+
+    const reusedGeneration = firstGeneration + reuse.handshake + reuse.send + reuse.sendDiagnostic + reuse.terminal;
+    const mixedGenerations = firstGeneration + nextSend;
+    assert.deepEqual(collectCodexRouteEvidence([reusedGeneration], known), new Map([[SECOND_CHAT, null]]));
+    assert.deepEqual(collectCodexRouteEvidence([mixedGenerations], known), new Map([[SECOND_CHAT, null]]));
+});
+
+test('route evidence keeps the legacy send message prefix case-sensitive', () => {
+    const own = routeLine(SECOND_CHAT, SECOND_CHAT);
+    const crossing = routeLine(SECOND_CHAT, FIRST_CHAT).replace('upstream send mode=', 'upstream send MODE=');
+    const evidence = collectCodexRouteEvidence([own + crossing], new Set([SECOND_CHAT]));
+
+    assert.deepEqual(evidence, new Map([[SECOND_CHAT, SECOND_CHAT]]));
+});
+
+test('a read boundary that hides the socket open cannot establish cross-route proof', async (context) => {
+    const home = await temporaryDirectory(context);
+    const log = join(home, 'proxy.log');
+    const own = requestLog(routeRequest(SECOND_CHAT, SECOND_CHAT, { usage: { input_tokens: 1 } }));
+    const { open, ...request } = routeRequest(SECOND_CHAT, FIRST_CHAT);
+    const visible = requestLog(request);
+    const padding = 'x'.repeat(12 * 1024 * 1024 - Buffer.byteLength(visible));
+    await mkdir(log + '.archive');
+    await writeFile(join(log + '.archive', '20261201T100000000-10-1'), own);
+    await writeFile(log, open + visible + padding);
+
+    const actual = await readCodexRouteEvidence(new Set([SECOND_CHAT]), { env: { ACP_LOG_FILE: log } });
+
+    assert.deepEqual(actual, new Map([[SECOND_CHAT, null]]));
 });
 
 test('the Codex index only returns requested IDs and their last usable title within the read bound', async (context) => {
