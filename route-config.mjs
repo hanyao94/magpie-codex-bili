@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { resolvePluginDirectories } from './plugin-paths.mjs';
 
 export const MAGPIE_ORIGIN = 'http://127.0.0.1:3425';
 export const BILI_ORIGIN = 'http://127.0.0.1:8787';
@@ -140,11 +140,10 @@ export async function checkRouteHealth(fetcher) {
     return { billionContext, magpie, fullPath };
 }
 
-export function createRouteConfig({ env, fetcher }) {
-    const home = homedir();
-    const configFile = join(env.CODEX_HOME || join(home, '.codex'), 'config.toml');
-    const appData = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-    const backupDir = join(appData, 'CodexBiliMagpieRoute', 'backups');
+export function createRouteConfig({ env, platform, home, fetcher }) {
+    const { configDirectory, dataDirectory } = resolvePluginDirectories({ env, platform, home });
+    const configFile = join(configDirectory, 'config.toml');
+    const backupDir = join(dataDirectory, 'CodexBiliMagpieRoute', 'backups');
 
     async function readConfig() {
         const bytes = await readFile(configFile);

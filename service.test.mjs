@@ -4,6 +4,7 @@ import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { loadDesktopPageSecret } from './index.mjs';
 import { isRouteServiceRunning, startRouteService } from './service.mjs';
 
@@ -77,12 +78,20 @@ test('overlapping desktop hosts load one signing key and accept the already-open
     assert.deepEqual(JSON.parse(result.text), { growthTokens: 100000 });
 });
 
-async function fixture(context, initial = original) {
+async function fixture(context, initial = original, {
+    platform = process.platform,
+    explicitHome = true,
+    localAppData = true,
+} = {}) {
     const temp = await mkdtemp(join(tmpdir(), 'codex-bili-magpie-test-'));
     context.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
-    const config = join(temp, 'codex', 'config.toml');
-    const data = join(temp, 'data');
+    const home = join(temp, 'home');
+    const explicitConfig = join(temp, 'codex');
+    const config = join(explicitHome ? explicitConfig : join(home, '.codex'), 'config.toml');
+    const localData = join(temp, 'data');
+    const windowsData = localAppData ? localData : join(home, 'AppData', 'Local');
+    const data = platform === 'darwin' ? join(home, 'Library', 'Application Support') : windowsData;
     const backups = join(data, 'CodexBiliMagpieRoute', 'backups');
     const probe = join(temp, 'probe.json');
     await mkdir(dirname(config), { recursive: true });
@@ -91,14 +100,17 @@ async function fixture(context, initial = original) {
         writeFile(probe, JSON.stringify({ online: true })),
     ]);
     const env = {
-        ...process.env,
-        CODEX_HOME: dirname(config),
-        LOCALAPPDATA: data,
+        CODEX_HOME: explicitHome ? explicitConfig : undefined,
+        LOCALAPPDATA: localAppData ? localData : undefined,
     };
     async function fetcher(url) {
         const { online } = JSON.parse(await readFile(probe, 'utf8'));
         if (!online) {
             throw new Error('isolated health probe unavailable');
+        }
+
+        if (url.endsWith('/__bili/config')) {
+            return Response.json({ compress: { nudgeGrowthTokens: 85_000 } });
         }
 
         if (url.endsWith('/__bili/health')) {
@@ -108,7 +120,7 @@ async function fixture(context, initial = original) {
         return Response.json({ name: 'magpie', secret: syntheticSecret });
     }
 
-    const server = await startRouteService({ port: 0, env, fetcher });
+    const server = await startRouteService({ port: 0, env, home, platform, fetcher });
     context.after(() => new Promise((resolve, reject) => {
         server.close((error) => {
             if (error) {
@@ -123,7 +135,10 @@ async function fixture(context, initial = original) {
     const { response, html } = await loadPage(origin);
     assert.equal(response.statusCode, 200);
     assert.equal(response.headers['cache-control'], 'no-store');
-    assert.match(response.headers['content-security-policy'], /frame-ancestors http:\/\/wails\.localhost(?:;|$)/);
+    const ancestors = response.headers['content-security-policy']
+        .split('; ')
+        .find((directive) => directive.startsWith('frame-ancestors '));
+    assert.equal(ancestors, 'frame-ancestors http://wails.localhost wails://localhost');
     assert.equal(response.headers['access-control-allow-origin'], undefined);
     const token = html.match(/name="codex-route-token" content="([^"]+)"/)[1];
 
@@ -135,7 +150,7 @@ async function fixture(context, initial = original) {
         async setOnline(online) {
             await writeFile(probe, JSON.stringify({ online }));
         },
-        async verifyConfig(expected, backupCount) {
+        async verifyConfig(expected, backupCount, expectedBackups) {
             assert.deepEqual(await readFile(config), expected);
             const entries = await readdir(backups).catch((error) => {
                 if (error.code === 'ENOENT') {
@@ -145,6 +160,11 @@ async function fixture(context, initial = original) {
                 throw error;
             });
             assert.equal(entries.length, backupCount);
+            for (const [action, bytes] of Object.entries(expectedBackups ?? {})) {
+                const entry = entries.find((file) => file.startsWith('config-before-' + action + '-'));
+                assert.ok(entry, 'missing backup for ' + action);
+                assert.deepEqual(await readFile(join(backups, entry)), bytes);
+            }
         },
         async api(path, method = 'GET', headers = {}, body) {
             const bodyHeaders = body ? { 'Content-Length': Buffer.byteLength(body) } : {};
@@ -159,6 +179,57 @@ async function fixture(context, initial = original) {
         },
     };
 }
+
+test('both desktop launch and fallback accept only the supported native page addresses', async () => {
+    const script = await readFile(new URL('./page/launch-url.js', import.meta.url), 'utf8');
+    const check = runInNewContext(script + '\n desktopLaunchUrl;');
+    const path = '/_magpie/plugin/0123456789abcdeF0123456789abcdeF/index.html';
+    const windows = 'http://wails.localhost' + path;
+    const macOS = 'wails://localhost' + path;
+
+    for (const url of [windows, windows + '?_o=http%3A%2F%2Fwails.localhost', macOS]) {
+        const fragment = new URLSearchParams({ launch: check(url) });
+        assert.equal(check(fragment.get('launch')), url);
+    }
+
+    for (const url of [
+        undefined, null, '', 'https://wails.localhost' + path, 'http://localhost' + path,
+        'wails://localhost.evil.test' + path, 'wails://user@localhost' + path, 'wails://localhost:80' + path,
+        macOS + '?_o=http%3A%2F%2Fwails.localhost', macOS + '?', macOS + '#draft', macOS + '\n',
+        macOS.replace('index.html', '../index.html'), macOS.replace('/0123', '/123'),
+        windows + '?_o=https%3A%2F%2Fexternal.test', windows + '?_o=http%3A%2F%2Fwails.localhost&extra=1',
+    ]) {
+        assert.equal(check(url), null, String(url));
+    }
+});
+
+test('both HTML documents serve the same versioned launch guard', async (context) => {
+    const run = await fixture(context);
+    const source = await readFile(new URL('./page/launch-url.js', import.meta.url), 'utf8');
+    const launcher = await readFile(new URL('./page/index.html', import.meta.url), 'utf8');
+    assert.match(launcher, /src="launch-url\.js\?v=1"[\s\S]*src="boot\.js\?v=10"/);
+
+    const { html } = await loadPage(run.origin);
+    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=16"/);
+    const asset = await send(run.origin + '/launch-url.js?v=1', { headers: {} });
+    assert.equal(asset.response.statusCode, 200);
+    assert.equal(asset.text, source);
+    assert.equal((await send(run.origin + '/launch-url.js', { headers: {} })).response.statusCode, 404);
+});
+
+test('the two platforms use the expected Codex and backup paths for explicit and default home', async (context) => {
+    for (const platform of ['win32', 'darwin']) {
+        for (const explicitHome of [true, false]) {
+            const run = await fixture(context, original, { platform, explicitHome, localAppData: explicitHome });
+            assert.equal((await run.api('threshold')).data.growthTokens, 85_000);
+            assert.equal((await run.api('status')).data.routes.length, 2);
+            assert.equal((await run.api('connect', 'POST')).status, 200);
+            await run.verifyConfig(connected, 1, { on: original });
+            assert.equal((await run.api('disconnect', 'POST')).status, 200);
+            await run.verifyConfig(original, 2, { on: original, off: connected });
+        }
+    }
+});
 
 test('opening and refreshing are read-only, and switching restores the original bytes', async (context) => {
     const run = await fixture(context);
@@ -218,6 +289,7 @@ test('wrong hosts, origins, tokens, methods and arbitrary actions cannot write',
         { Host: 'untrusted.example' },
         { Origin: 'https://untrusted.example' },
         { Origin: 'http://wails.localhost' },
+        { Origin: 'wails://localhost' },
     ]) {
         assert.deepEqual(await run.api('connect', 'POST', headers), forbidden);
         assert.deepEqual(await run.api('disconnect', 'POST', headers), forbidden);

@@ -35,10 +35,8 @@ const unavailable = '暂时无法读取本地路由状态。可刷新重试，�
 const onlineInterval = 4000;
 const recoveryInterval = 2000;
 const launchAfter = 15000;
-const launchPattern =
-    /^http:\/\/wails\.localhost\/_magpie\/plugin\/[0-9a-fA-F]{32}\/index\.html(?:\?_o=http%3A%2F%2Fwails\.localhost)?$/;
 const launchFromFragment = new URLSearchParams(location.hash.slice(1)).get('launch');
-const launchUrl = launchPattern.exec(launchFromFragment)?.[0] === launchFromFragment ? launchFromFragment : null;
+const launchUrl = desktopLaunchUrl(launchFromFragment);
 const serviceVersionPattern = /^codex-bili-magpie-route\/panel-v[1-9][0-9]*$/;
 const serviceInstancePattern = /^[0-9a-f]{32}$/;
 

@@ -1,0 +1,59 @@
+name: Desktop compatibility
+
+on:
+  push:
+    branches: [macos-compat-preview]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: macOS native WKWebView }
+          - { os: windows-2025, name: Windows Edge sandbox }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Run plugin tests and check the distribution
+        run: |
+          bun test
+          npm pack --dry-run
+      - name: Exercise the native WKWebView
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-probe"
+          xcrun swiftc -swift-version 5 -framework AppKit -framework WebKit \
+            checks/wkwebview.swift -o "$RUNNER_TEMP/wkwebview-probe"
+          bun checks/desktop-probe.mjs "$RUNNER_TEMP/wkwebview-probe" 2>&1 \
+            | tee "$RUNNER_TEMP/desktop-probe/wkwebview.log"
+      - name: Exercise the Windows Edge sandbox
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts playwright-core@1.57.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probeDirectory = Join-Path $env:RUNNER_TEMP 'desktop-probe'
+          New-Item -ItemType Directory -Path $probeDirectory -Force | Out-Null
+          $env:MAGPIE_PROBE_PORT = '0'
+          $env:MAGPIE_PROBE_SCREENSHOT = Join-Path $probeDirectory 'edge.png'
+          bun checks/desktop-probe.mjs 2>&1 | Tee-Object -FilePath (Join-Path $probeDirectory 'edge.log')
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-probe-${{ matrix.os }}
+          path: ${{ runner.temp }}/desktop-probe/
+          if-no-files-found: ignore

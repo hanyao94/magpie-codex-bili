@@ -1,16 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { resolvePluginDirectories } from './plugin-paths.mjs';
 import { isRouteServiceRunning, startRouteService } from './service.mjs';
 
 const DESKTOP_PORT = 3488;
 const READY_INTERVAL_MS = 2000;
 const STARTUP_DIRECTORY = new URL('./page/.runtime/', import.meta.url);
 
-export async function loadDesktopPageSecret(localAppData = process.env.LOCALAPPDATA
-    || join(homedir(), 'AppData', 'Local')) {
-    const directory = join(localAppData, 'CodexBiliMagpieRoute');
+export async function loadDesktopPageSecret(dataDirectory = resolvePluginDirectories().dataDirectory) {
+    const directory = join(dataDirectory, 'CodexBiliMagpieRoute');
     const keyFile = join(directory, 'panel-signing.key');
     try {
         return await readPageSecret(keyFile);

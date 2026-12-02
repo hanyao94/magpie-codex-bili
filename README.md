@@ -1,20 +1,26 @@
 # Codex 上下文压缩
 
-Windows Magpie 桌面插件，当前为预览版。打开插件页可切换 Codex 的代理线路、查看共享 billion-context 的健康状态和 token 节省，并调整折叠提醒阈值。
+Windows 和 macOS 的 Magpie 桌面插件，当前为兼容性预览版。打开插件页可切换 Codex 的代理线路、查看共享 billion-context 的健康状态和 token 节省，并调整折叠提醒阈值。
 
 ## 安装
 
-从 GitHub 安装：
+Windows 稳定版可从 npm 安装：
+
+```sh
+magpie plugin add npm:codex-bili-magpie-route
+```
+
+也可从 GitHub 默认分支安装 Windows 版本：
 
 ```powershell
 magpie plugin add github:hanyao94/magpie-codex-bili
 ```
 
-也可以下载 [v0.1.15 源码 ZIP](https://github.com/hanyao94/magpie-codex-bili/archive/refs/tags/v0.1.15.zip)，解压后按下方的本地文件夹方式安装。
+也可以下载 [v0.1.15 源码 ZIP](https://github.com/hanyao94/magpie-codex-bili/archive/refs/tags/v0.1.15.zip)。试用 Windows 和 macOS 兼容性预览时，请下载或检出候选分支 `macos-compat-preview`，再按下方的本地文件夹方式安装。
 
 1. 确认 Codex 已配置 Magpie 的登录和自定义供应商。两处地址应为下表的直连形式，或已经通过 billion-context 接入。Magpie 监听 `127.0.0.1:3425`，共享代理监听 `127.0.0.1:8787`。
-2. 在 Magpie 的插件设置中选择从本地文件夹安装，选中包含 `package.json` 的项目根目录。也可以在 PowerShell 执行 `magpie plugin add "<插件目录的绝对路径>"`。
-3. 打开 Magpie 侧栏的 **Codex 上下文压缩**。首次打开会启动仅监听 `127.0.0.1:3488` 的本地服务。该目录需要可写，以便插件把端口启动结果传给页面。已在 Windows Magpie 0.1.5327 上验证。插件使用 Magpie 提供的 Bun 运行环境。
+2. 在 Magpie 的插件设置中选择从本地文件夹安装，选中包含 `package.json` 的项目根目录。也可以在终端执行 `magpie plugin add "<插件目录的绝对路径>"`。
+3. 打开 Magpie 侧栏的 **Codex 上下文压缩**。首次打开会启动仅监听 `127.0.0.1:3488` 的本地服务。该目录需要可写，以便插件把端口启动结果传给页面。插件使用 Magpie 提供的 Bun 运行环境。兼容性预览的原生 macOS 和 Windows 验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
 
 Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 Magpie 用户配置即可继续使用。如果移动了目录，移除旧登记后选择新目录。
 
@@ -33,7 +39,14 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 | 顶层 `openai_base_url` | `http://127.0.0.1:3425/backend-api/codex` | `http://127.0.0.1:8787/bili/http://127.0.0.1:3425/backend-api/codex` |
 | `[model_providers.magpie]` 下的 `base_url` | `http://127.0.0.1:3425/v1` | `http://127.0.0.1:8787/bili/http://127.0.0.1:3425/v1` |
 
-插件使用当前用户的 `%CODEX_HOME%\config.toml`，未设置时使用 `%USERPROFILE%\.codex\config.toml`。成功修改前会在 `%LOCALAPPDATA%\CodexBiliMagpieRoute\backups` 中备份原配置。遇到缺失、冲突或无法安全定位的字段，切换会停止。两处地址必须分别以可直接编辑的单行字符串保存在顶层和 Magpie 供应商表中。
+插件优先使用 `CODEX_HOME` 指定的目录内的 `config.toml`，未设置时使用当前用户主目录下的 `.codex/config.toml`。
+
+| 平台 | 备份及面板签名密钥目录 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\CodexBiliMagpieRoute`，未设置时使用 `%USERPROFILE%\AppData\Local\CodexBiliMagpieRoute` |
+| macOS | `~/Library/Application Support/CodexBiliMagpieRoute` |
+
+插件在修改前将原配置以原始字节保存到上表目录的 `backups` 子目录，面板签名密钥存放在同一应用目录。遇到缺失、冲突或无法安全定位的字段，切换会停止。两处地址必须分别以可直接编辑的单行字符串保存在顶层和 Magpie 供应商表中。
 
 ## Token 统计与阈值
 
@@ -59,7 +72,7 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 在插件项目目录运行 `bun test`。用例覆盖接入、回退、代理离线、地址冲突、请求鉴权、端口占用、节省统计和阈值变更。
 
-从 GitHub 或本地文件夹分发。可运行 `npm pack --dry-run` 检查打包清单。
+从 GitHub 或本地文件夹分发。可运行 `npm pack --dry-run` 检查打包清单。候选分支在 GitHub Actions 上使用临时用户目录和模拟代理执行 Windows/macOS 回归，macOS 另用 AppKit 的原生 WKWebView 检查启动、服务重启与回跳。
 
 ## 许可证
 

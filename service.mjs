@@ -6,15 +6,16 @@ import { checkRouteHealth, createRouteConfig, RouteError } from './route-config.
 
 const HOST = '127.0.0.1';
 const PORT = 3488;
-const DESKTOP_ORIGIN = 'http://wails.localhost';
+const DESKTOP_ORIGINS = 'http://wails.localhost wails://localhost';
 const TOKEN_HEADER = 'x-codex-route-token';
 const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v16';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v17';
 const ASSETS = [
-    { path: '/app.js?v=15', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/app.js?v=16', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
     { path: '/metrics.js?v=15', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
     { path: '/style.css?v=16', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
@@ -102,11 +103,13 @@ function sendBiliError(response, error) {
 export async function startRouteService({
     port = PORT,
     env = process.env,
+    platform = process.platform,
+    home,
     fetcher = globalThis.fetch,
     bili = createBiliClient(fetcher),
     pageSecret,
 } = {}) {
-    const routeConfig = createRouteConfig({ env, fetcher });
+    const routeConfig = createRouteConfig({ env, platform, home, fetcher });
     const tokens = makePageTokens(pageSecret);
     // A new listener can replace the old one between health checks without changing the version.
     const instance = randomBytes(16).toString('hex');
@@ -133,7 +136,7 @@ export async function startRouteService({
             'script-src ' + origin,
             'style-src ' + origin,
             'connect-src ' + origin,
-            'frame-ancestors ' + DESKTOP_ORIGIN,
+            'frame-ancestors ' + DESKTOP_ORIGINS,
             'base-uri \'none\'',
             'form-action \'none\'',
         ].join('; '));

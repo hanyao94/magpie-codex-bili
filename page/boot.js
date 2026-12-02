@@ -2,9 +2,7 @@ const startup = document.querySelector('#startup');
 const retry = document.querySelector('#retry');
 const startedAt = Date.now();
 const deadline = startedAt + 15000;
-const launchPattern =
-    /^http:\/\/wails\.localhost\/_magpie\/plugin\/[0-9a-fA-F]{32}\/index\.html(?:\?_o=http%3A%2F%2Fwails\.localhost)?$/;
-const launchUrl = launchPattern.test(location.href) ? location.href : '';
+const launchUrl = desktopLaunchUrl(location.href);
 const bridgeWait = 5000;
 
 function showFailure(message) {
@@ -15,7 +13,7 @@ function showFailure(message) {
 async function openRoutePage() {
     // The native launch document can have an opaque effective origin in the sandbox.
     if (!launchUrl) {
-        startup.textContent = '此页面仅支持 Windows Magpie 桌面版。';
+        startup.textContent = '此页面仅支持 Windows 和 macOS 的 Magpie 桌面版。';
         return;
     }
 
