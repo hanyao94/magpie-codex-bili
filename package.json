@@ -1,0 +1,42 @@
+{
+  "name": "codex-bili-magpie-route",
+  "version": "0.1.15",
+  "private": true,
+  "license": "MIT",
+  "repository": "github:hanyao94/magpie-codex-bili",
+  "description": "在 Windows Magpie 中管理 Codex 的 billion-context 路由",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "service.mjs",
+    "route-config.mjs",
+    "bili.mjs",
+    "proxy-history.mjs",
+    "page/index.html",
+    "page/boot.js",
+    "ui/index.html",
+    "ui/app.js",
+    "ui/metrics.js",
+    "ui/style.css"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "engines": {
+    "magpie": ">=0.1.5256"
+  },
+  "magpie": {
+    "page": {
+      "title": "Codex 上下文压缩",
+      "file": "page/index.html",
+      "service": {
+        "port": 3488,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3488
+    }
+  }
+}

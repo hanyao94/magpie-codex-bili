@@ -1,0 +1,329 @@
+const token = document.querySelector('meta[name="codex-route-token"]').content;
+const panelVersion = document.querySelector('meta[name="codex-route-panel-version"]').content;
+const panelInstance = document.querySelector('meta[name="codex-route-panel-instance"]').content;
+const refresh = document.querySelector('#refresh');
+const connectionStatus = document.querySelector('#connection-status');
+const connect = document.querySelector('#connect');
+const disconnect = document.querySelector('#disconnect');
+const disconnectDialog = document.querySelector('#disconnect-dialog');
+const disconnectCancel = document.querySelector('#disconnect-cancel');
+const disconnectConfirm = document.querySelector('#disconnect-confirm');
+const routeState = document.querySelector('#route-state');
+const loginRoute = document.querySelector('#login-route');
+const providerRoute = document.querySelector('#provider-route');
+const biliHealth = document.querySelector('#bili-health');
+const magpieHealth = document.querySelector('#magpie-health');
+const chainHealth = document.querySelector('#chain-health');
+const feedback = document.querySelector('#feedback');
+
+const messages = {
+    route_conflict: 'Codex 的路由地址与预期不一致。请检查配置后再重试。',
+    helper_unavailable: '无法读取或切换 Codex 路由。请检查 Codex 配置文件和插件。',
+    chain_unavailable: '代理转发不可用，接入已停止。请先检查服务健康。',
+    switch_in_progress: '正在执行另一次切换。请刷新后重试。',
+    page_expired: '页面已过期，请刷新后重试。',
+};
+const routeLabels = {
+    connected: '2 / 2 条线路已接入',
+    direct: '2 / 2 条线路直连 Magpie',
+    mixed: '1 / 2 条线路已接入',
+    conflict: '地址冲突',
+    unknown: '状态不可用',
+};
+
+const unavailable = '暂时无法读取本地路由状态。可刷新重试，或从 Magpie 侧栏重新打开插件。';
+const onlineInterval = 4000;
+const recoveryInterval = 2000;
+const launchAfter = 15000;
+const launchPattern =
+    /^http:\/\/wails\.localhost\/_magpie\/plugin\/[0-9a-fA-F]{32}\/index\.html(?:\?_o=http%3A%2F%2Fwails\.localhost)?$/;
+const launchFromFragment = new URLSearchParams(location.hash.slice(1)).get('launch');
+const launchUrl = launchPattern.exec(launchFromFragment)?.[0] === launchFromFragment ? launchFromFragment : null;
+const serviceVersionPattern = /^codex-bili-magpie-route\/panel-v[1-9][0-9]*$/;
+const serviceInstancePattern = /^[0-9a-f]{32}$/;
+
+let busy = false;
+let haveRoutes = false;
+let currentRoute = 'unknown';
+let chainReady = false;
+let needsReload = false;
+let stale = false;
+let unreachableSince = null;
+let lastServiceInstance = panelInstance;
+let connectionFailures = 0;
+let checkingConnection = false;
+let refreshRequested = true;
+let healthTimer;
+
+function panelAvailable() {
+    return !stale && !needsReload;
+}
+
+function updateControls() {
+    const routeLocked = busy || !panelAvailable() || !haveRoutes;
+    refresh.disabled = busy;
+    connect.disabled = routeLocked || !chainReady || currentRoute === 'connected';
+    disconnect.disabled = routeLocked || currentRoute === 'direct';
+    disconnectConfirm.disabled = disconnect.disabled;
+    metrics.updateControls();
+}
+
+function markDisconnected() {
+    connectionFailures += 1;
+    stale = true;
+    unreachableSince ??= performance.now();
+    connectionStatus.textContent = '面板服务暂时不可用，正在自动重连。已读取的数据会保留。';
+    updateControls();
+
+    if (!checkingConnection) {
+        scheduleHealthCheck(0);
+    }
+}
+
+function markExpired() {
+    needsReload = true;
+    connectionStatus.textContent = '面板凭据已过期，正在等待服务就绪后重新载入。';
+    updateControls();
+
+    if (!checkingConnection) {
+        scheduleHealthCheck(0);
+    }
+}
+
+function scheduleHealthCheck(delay) {
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(() => void checkConnection(), delay);
+}
+
+async function readServiceMarker() {
+    try {
+        const response = await fetch('/plugin-health', {
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            signal: AbortSignal.timeout(1500),
+        });
+        if (!response.ok) {
+            return null;
+        }
+
+        const version = await response.text();
+        const instance = response.headers.get('X-Codex-Route-Instance');
+        if (serviceVersionPattern.exec(version)?.[0] !== version
+            || (version === panelVersion && !serviceInstancePattern.test(instance))) {
+            return null;
+        }
+
+        return { version, instance };
+    } catch {
+        return null;
+    }
+}
+
+async function checkConnection() {
+    if (checkingConnection) {
+        return;
+    }
+
+    checkingConnection = true;
+    clearTimeout(healthTimer);
+    try {
+        const service = await readServiceMarker();
+        const hasActiveOperation = busy || metrics.isSaving();
+        const mayNavigate = !hasActiveOperation && !disconnectDialog.open;
+        if (!service) {
+            markDisconnected();
+            if (launchUrl && mayNavigate && performance.now() - unreachableSince >= launchAfter) {
+                location.replace(launchUrl);
+            }
+            return;
+        }
+
+        unreachableSince = null;
+        if (service.version !== panelVersion) {
+            markExpired();
+        } else if (!needsReload && service.instance !== lastServiceInstance) {
+            lastServiceInstance = service.instance;
+            stale = true;
+            connectionStatus.textContent = '面板服务已重新启动，正在等待刷新数据。';
+            updateControls();
+        }
+
+        if (hasActiveOperation) {
+            return;
+        }
+
+        if (needsReload) {
+            if (mayNavigate) {
+                location.replace('/panel?t=' + Date.now() + location.hash);
+            }
+            return;
+        }
+
+        if (refreshRequested || stale) {
+            refreshRequested = false;
+            await refreshPanel();
+        }
+    } finally {
+        checkingConnection = false;
+        const waitingForRecovery = !panelAvailable() || refreshRequested;
+        scheduleHealthCheck(waitingForRecovery ? recoveryInterval : onlineInterval);
+    }
+}
+
+async function requestLocal(path, method = 'GET', body) {
+    let response;
+    let data;
+    try {
+        response = await fetch(path, {
+            method,
+            body,
+            headers: { 'X-Codex-Route-Token': token },
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            signal: AbortSignal.timeout(method === 'GET' ? 7000 : 15000),
+        });
+        data = await response.json();
+    } catch {
+        markDisconnected();
+        throw new Error('transport');
+    }
+
+    if (!response.ok) {
+        if (data?.error === 'page_expired') {
+            markExpired();
+        }
+
+        throw new Error(data?.error);
+    }
+
+    return data;
+}
+
+function setBusy(next) {
+    busy = next;
+    updateControls();
+}
+
+function showHealth(element, healthy) {
+    if (typeof healthy !== 'boolean') {
+        element.textContent = '未知';
+        element.dataset.state = 'unknown';
+        return;
+    }
+
+    element.textContent = healthy ? '正常' : '不可用';
+    element.dataset.state = healthy ? 'healthy' : 'unavailable';
+}
+
+function showStatus({ routes, health, error }) {
+    haveRoutes = Array.isArray(routes);
+    let state = error === 'route_conflict' ? 'conflict' : 'unknown';
+    if (haveRoutes) {
+        state = routes[0].mode === routes[1].mode ? routes[0].mode : 'mixed';
+    }
+    currentRoute = state;
+    chainReady = health?.fullPath === true;
+    connect.textContent = state === 'connected' ? '已全部接入' : '两条线路一起接入';
+
+    loginRoute.textContent = routes?.[0]?.route ?? '—';
+    providerRoute.textContent = routes?.[1]?.route ?? '—';
+    routeState.textContent = routeLabels[state];
+    routeState.dataset.state = state;
+    showHealth(biliHealth, health?.billionContext);
+    showHealth(magpieHealth, health?.magpie);
+    showHealth(chainHealth, health?.fullPath);
+    return messages[error] ?? '';
+}
+
+async function readStatus() {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const status = await requestLocal('/api/status');
+            const message = showStatus(status);
+            return { confirmed: haveRoutes, message, retry: status.error === 'helper_unavailable' };
+        } catch (error) {
+            if (error.message === 'transport' && attempt === 0) {
+                await new Promise((resolve) => setTimeout(resolve, 350));
+                continue;
+            }
+
+            haveRoutes = false;
+            return { confirmed: false, message: messages[error.message] ?? unavailable, retry: true };
+        }
+    }
+}
+
+async function update(action) {
+    if (busy || !panelAvailable()) {
+        return;
+    }
+
+    setBusy(true);
+    feedback.textContent = action === 'connect' ? '正在检查转发并接入…' : '正在恢复直连…';
+
+    let message;
+    let needsConfirmation = false;
+    try {
+        const { changed } = await requestLocal('/api/' + action, 'POST');
+        if (changed) {
+            message = '配置已更新。退出并重新打开 Codex 后生效。';
+        } else if (action === 'connect') {
+            message = '已经接入 billion-context，转发检查通过。';
+        } else {
+            message = '已经直连 Magpie。';
+        }
+    } catch (error) {
+        message = messages[error.message];
+        needsConfirmation = !message;
+    }
+
+    const readback = await readStatus();
+    if (needsConfirmation) {
+        const expected = action === 'connect' ? 'connected' : 'direct';
+        message = readback.confirmed
+            ? (currentRoute === expected
+                ? '已读回目标线路。退出并重新打开 Codex 后生效。'
+                : '已读回配置，尚未切换到目标线路。可重新操作。')
+            : '切换结果暂未确认。请先刷新核对当前线路。';
+    }
+
+    feedback.textContent = [message, readback.message !== message ? readback.message : ''].filter(Boolean).join(' ');
+    setBusy(false);
+}
+
+async function refreshPanel() {
+    const failuresBeforeRefresh = connectionFailures;
+    setBusy(true);
+    try {
+        const [readback, metricsRead] = await Promise.all([readStatus(), metrics.refresh()]);
+        refreshRequested ||= readback.retry || !metricsRead;
+        feedback.textContent = readback.message;
+
+        if (!needsReload && connectionFailures === failuresBeforeRefresh) {
+            stale = false;
+            connectionStatus.textContent = '';
+        }
+    } finally {
+        setBusy(false);
+    }
+}
+
+refresh.addEventListener('click', () => {
+    refreshRequested = true;
+    void checkConnection();
+});
+connect.addEventListener('click', () => update('connect'));
+disconnect.addEventListener('click', () => disconnectDialog.showModal());
+disconnectCancel.addEventListener('click', () => disconnectDialog.close());
+disconnectConfirm.addEventListener('click', () => {
+    if (!disconnectDialog.open || disconnect.disabled) {
+        return;
+    }
+
+    disconnectDialog.close();
+    void update('disconnect');
+});
+
+document.addEventListener('DOMContentLoaded', () => void checkConnection(), { once: true });
