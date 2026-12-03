@@ -4,13 +4,13 @@ Windows 和 macOS 的 Magpie 桌面插件，支持按聊天查看折叠次数和
 
 ## 安装
 
-Windows 和 macOS 可通过 Magpie CLI 按 npm 包名安装。Magpie 安装时会一并安装插件声明的依赖。
+在 Magpie 的插件发现页搜索 `magpie-codex-bili` 进行安装。也可以通过 Magpie CLI 按 npm 包名安装。Magpie 会一并安装插件声明的依赖。
 
 ```sh
 magpie plugin add npm:codex-bili-magpie-route
 ```
 
-1. 即时切换需要支持 `GET /__magpie/codex-bili` 的本机 Magpie 网关。Codex 的登录和自定义供应商地址使用下表的固定入口，Magpie 监听 `127.0.0.1:3425`，共享代理监听 `127.0.0.1:8787`。旧安装启用固定入口前先备份两处配置，运行中的旧 Codex 在下次正常打开时读取固定地址。
+1. 自 `0.1.24` 起，即时切换需要已经接入 `GET /__magpie/codex-bili` 的 Magpie 网关。面板会核对网关能力，未接入该能力的网关会显示版本提示。Codex 的登录和自定义供应商地址使用下表的固定入口，Magpie 监听 `127.0.0.1:3425`，共享代理监听 `127.0.0.1:8787`。旧安装启用固定入口前先备份两处配置，运行中的旧 Codex 在下次正常打开时读取固定地址。
 2. 如需从本地文件夹安装，在 Magpie 的插件设置中选中包含 `package.json` 的项目根目录，也可以运行 `magpie plugin add "<插件目录的绝对路径>"`。在 Windows 上，登记本地目录前先进入该目录运行 `bun install --ignore-scripts`，将固定版本的 `billion-context` 安装到插件自己的 `node_modules`。
 3. 在 Magpie 侧栏打开 **Codex 上下文压缩**。面板服务监听 `127.0.0.1:3488`，插件目录需要可写，以便服务把端口启动结果传给页面。插件使用 Magpie 提供的 Bun。macOS 原生 WKWebView 和 Windows Edge 沙盒的验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
 
