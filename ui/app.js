@@ -19,7 +19,7 @@ const feedback = document.querySelector('#feedback');
 const messages = {
     route_conflict: 'Codex 的路由地址与预期不一致。请检查配置后再重试。',
     helper_unavailable: '无法读取或切换 Codex 路由。请检查 Codex 配置文件和插件。',
-    chain_unavailable: '代理转发不可用，接入已停止。请先检查服务健康。',
+    chain_unavailable: '本次接入的转发检查未通过。请根据上方状态重试。',
     switch_in_progress: '正在执行另一次切换。请刷新后重试。',
     page_expired: '页面已过期，请刷新后重试。',
 };
@@ -34,6 +34,7 @@ const routeLabels = {
 const unavailable = '暂时无法读取本地路由状态。可刷新重试，或从 Magpie 侧栏重新打开插件。';
 const onlineInterval = 4000;
 const recoveryInterval = 2000;
+const routeCheckInterval = 15000;
 const launchAfter = 15000;
 const launchFromFragment = new URLSearchParams(location.hash.slice(1)).get('launch');
 const launchUrl = typeof desktopLaunchUrl === 'function' ? desktopLaunchUrl(launchFromFragment) : null;
@@ -51,6 +52,12 @@ let lastServiceInstance = panelInstance;
 let connectionFailures = 0;
 let checkingConnection = false;
 let refreshRequested = true;
+let retryRouteStatus = false;
+let lastRouteCheck = -Infinity;
+let forwardingCheckFailed = false;
+let routeActionVersion = 0;
+let routeActionMessage = '';
+let routeStatusMessage = '';
 let healthTimer;
 
 function panelAvailable() {
@@ -161,10 +168,12 @@ async function checkConnection() {
         if (refreshRequested || stale) {
             refreshRequested = false;
             await refreshPanel();
+        } else if (retryRouteStatus || performance.now() - lastRouteCheck >= routeCheckInterval) {
+            await refreshPanel({ statusOnly: true });
         }
     } finally {
         checkingConnection = false;
-        const waitingForRecovery = !panelAvailable() || refreshRequested;
+        const waitingForRecovery = !panelAvailable() || refreshRequested || retryRouteStatus;
         scheduleHealthCheck(waitingForRecovery ? recoveryInterval : onlineInterval);
     }
 }
@@ -204,6 +213,11 @@ function setBusy(next) {
     updateControls();
 }
 
+function showFeedback() {
+    const status = routeStatusMessage === routeActionMessage ? '' : routeStatusMessage;
+    feedback.textContent = [routeActionMessage, status].filter(Boolean).join(' ');
+}
+
 function showHealth(element, healthy) {
     if (typeof healthy !== 'boolean') {
         element.textContent = '未知';
@@ -222,8 +236,9 @@ function showStatus({ routes, health, error }) {
         state = routes[0].mode === routes[1].mode ? routes[0].mode : 'mixed';
     }
     currentRoute = state;
-    chainReady = health?.fullPath === true;
-    connect.textContent = state === 'connected' ? '已全部接入' : '两条线路一起接入';
+    chainReady = health?.billionContext === true && health?.fullPath === true;
+    retryRouteStatus = error === 'helper_unavailable' || !chainReady || health?.magpie !== true;
+    connect.textContent = state === 'connected' ? '已接入上下文压缩' : '接入上下文压缩';
 
     loginRoute.textContent = routes?.[0]?.route ?? '—';
     providerRoute.textContent = routes?.[1]?.route ?? '—';
@@ -231,24 +246,51 @@ function showStatus({ routes, health, error }) {
     routeState.dataset.state = state;
     showHealth(biliHealth, health?.billionContext);
     showHealth(magpieHealth, health?.magpie);
-    showHealth(chainHealth, health?.fullPath);
+
+    const firstForwardingFailure = !forwardingCheckFailed && health?.fullPath === false
+        && health.billionContext === true && health.magpie === true;
+    forwardingCheckFailed = health?.fullPath === false;
+    if (firstForwardingFailure) {
+        chainHealth.textContent = '复查中';
+        chainHealth.dataset.state = 'checking';
+    } else {
+        showHealth(chainHealth, health?.fullPath);
+    }
+
     return messages[error] ?? '';
 }
 
 async function readStatus() {
+    const actionVersion = routeActionVersion;
+    lastRouteCheck = performance.now();
     for (let attempt = 0; ; attempt++) {
         try {
             const status = await requestLocal('/api/status');
-            const message = showStatus(status);
-            return { confirmed: haveRoutes, message, retry: status.error === 'helper_unavailable' };
+            // A delayed background read can contain the configuration from before a switch.
+            if (actionVersion !== routeActionVersion) {
+                return null;
+            }
+
+            routeStatusMessage = showStatus(status);
+            return haveRoutes;
         } catch (error) {
+            if (actionVersion !== routeActionVersion) {
+                return null;
+            }
+
             if (error.message === 'transport' && attempt === 0) {
                 await new Promise((resolve) => setTimeout(resolve, 350));
+                if (actionVersion !== routeActionVersion) {
+                    return null;
+                }
+
                 continue;
             }
 
             haveRoutes = false;
-            return { confirmed: false, message: messages[error.message] ?? unavailable, retry: true };
+            retryRouteStatus = true;
+            routeStatusMessage = messages[error.message] ?? unavailable;
+            return false;
         }
     }
 }
@@ -258,8 +300,10 @@ async function update(action) {
         return;
     }
 
+    routeActionVersion += 1;
     setBusy(true);
-    feedback.textContent = action === 'connect' ? '正在检查转发并接入…' : '正在恢复直连…';
+    routeActionMessage = action === 'connect' ? '正在检查转发并接入…' : '正在恢复直连…';
+    showFeedback();
 
     let message;
     let needsConfirmation = false;
@@ -277,34 +321,48 @@ async function update(action) {
         needsConfirmation = !message;
     }
 
-    const readback = await readStatus();
+    const confirmed = await readStatus();
     if (needsConfirmation) {
         const expected = action === 'connect' ? 'connected' : 'direct';
-        message = readback.confirmed
+        message = confirmed
             ? (currentRoute === expected
                 ? '已读回目标线路。退出并重新打开 Codex 后生效。'
                 : '已读回配置，尚未切换到目标线路。可重新操作。')
             : '切换结果暂未确认。请先刷新核对当前线路。';
     }
 
-    feedback.textContent = [message, readback.message !== message ? readback.message : ''].filter(Boolean).join(' ');
+    routeActionMessage = message;
+    showFeedback();
     setBusy(false);
 }
 
-async function refreshPanel() {
+async function refreshPanel({ statusOnly = false } = {}) {
     const failuresBeforeRefresh = connectionFailures;
-    setBusy(true);
+    if (!statusOnly) {
+        setBusy(true);
+    }
+
     try {
-        const [readback, metricsRead] = await Promise.all([readStatus(), metrics.refresh()]);
-        refreshRequested ||= readback.retry || !metricsRead;
-        feedback.textContent = readback.message;
+        if (await readStatus() === null) {
+            return;
+        }
+
+        showFeedback();
+        if (!statusOnly) {
+            const metricsRead = await metrics.refresh();
+            refreshRequested ||= !metricsRead;
+        }
 
         if (!needsReload && connectionFailures === failuresBeforeRefresh) {
             stale = false;
             connectionStatus.textContent = '';
         }
     } finally {
-        setBusy(false);
+        if (statusOnly) {
+            updateControls();
+        } else {
+            setBusy(false);
+        }
     }
 }
 

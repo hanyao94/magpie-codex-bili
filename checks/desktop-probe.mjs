@@ -44,6 +44,7 @@ const config = Buffer.from([
 ].join('\r\n'));
 const apiPosts = [];
 const messages = [];
+const upstreamReads = [];
 let service;
 let pulse;
 let pendingAnnouncement;
@@ -52,6 +53,8 @@ let foldCount = 4;
 let secondLastSeen = initialSecondLastSeen;
 let additionalSessions = [];
 let statisticsUnavailable = false;
+let forwardingMode = 'healthy';
+let biliHealthy = true;
 let threshold = 50_000;
 let closeBrowser;
 let nativeWindow;
@@ -174,10 +177,12 @@ async function fakeFetch(address, options) {
     const url = String(address);
     assert.equal(options?.method ?? 'GET', 'GET', 'unexpected write to simulated upstream');
     if (url === 'http://127.0.0.1:8787/__bili/config') {
+        upstreamReads.push('threshold');
         return Response.json({ compress: { nudgeGrowthTokens: threshold } });
     }
 
     if (url === 'http://127.0.0.1:8787/__bili/sessions') {
+        upstreamReads.push('savings');
         if (statisticsUnavailable) {
             return new Response(null, { status: 503 });
         }
@@ -218,11 +223,30 @@ async function fakeFetch(address, options) {
     }
 
     if (url === 'http://127.0.0.1:8787/__bili/health') {
-        return Response.json({ ok: true });
+        return Response.json({ ok: biliHealthy });
     }
 
-    if (url === 'http://127.0.0.1:3425/' || url === 'http://127.0.0.1:8787/bili/http://127.0.0.1:3425/') {
+    if (url === 'http://127.0.0.1:3425/') {
         return Response.json({ name: 'magpie' });
+    }
+
+    if (url === 'http://127.0.0.1:8787/bili/http://127.0.0.1:3425/') {
+        upstreamReads.push('forwarding-start');
+        try {
+            if (forwardingMode === 'timeout-once') {
+                forwardingMode = 'healthy';
+                await wait(3_000, undefined, { signal: options.signal });
+            } else if (forwardingMode === 'timeout-offline-once') {
+                forwardingMode = 'offline';
+                await wait(3_000, undefined, { signal: options.signal });
+            } else if (forwardingMode === 'offline') {
+                return new Response(null, { status: 503 });
+            }
+
+            return Response.json({ name: 'magpie' });
+        } finally {
+            upstreamReads.push('forwarding-end');
+        }
     }
 
     assert.fail('unexpected fetch in isolated proxy fixture ' + url);
@@ -435,7 +459,7 @@ async function exerciseManyChats(page, originalIndex) {
             lastSeen: Date.parse('2026-12-01T09:00:00Z') - sequence * 60_000,
         };
         if (sequence === 4) {
-            additionalSessions.push({ ...entry, blocks: 2 });
+            additionalSessions.push({ ...entry, blocks: 0 });
             continue;
         }
 
@@ -498,9 +522,10 @@ async function exerciseManyChats(page, originalIndex) {
     assert.equal(await named('批次核对 3').locator('.chat-context').textContent(), '0 tokens');
     assert.equal(await named('批次核对 3').locator('.chat-usd').textContent(), '0.00 美元');
     assert.equal(await named('批次核对 4').locator('.chat-folds-label').textContent(), '当前保留的折叠块');
-    assert.equal(await named('批次核对 4').locator('.chat-folds').textContent(), '2');
+    assert.equal(await named('批次核对 4').locator('.chat-folds').textContent(), '0');
     assert.equal(await named('批次核对 4').locator('.chat-net').textContent(), '—');
-    assert.match(await named('批次核对 4').locator('.chat-ledger-note').textContent(), /缺少完整的原始账本/);
+    assert.match(await named('批次核对 4').locator('.chat-request').textContent(), /最近经代理的请求/);
+    assert.match(await named('批次核对 4').locator('.chat-ledger-note').textContent(), /已观察到代理请求.*暂未计入汇总/);
     assert.equal(await named('批次核对 5').locator('.chat-usd').textContent(), '少花不到 0.01 美元');
     assert.equal(await named('批次核对 6').locator('.chat-usd').textContent(), '多花不到 0.01 美元');
     assert.equal(await named('批次核对 7').locator('.chat-context').textContent(), '—');
@@ -594,7 +619,7 @@ async function exerciseManyChats(page, originalIndex) {
     ]);
     assert.deepEqual(await units(), [null, null, null, null]);
     assert.equal(await rows.locator('.chat-ledger-note').getAttribute('data-state'), 'incomplete_ledger');
-    assert.match(await rows.locator('.chat-ledger-note').innerText(), /缺少完整的原始账本/);
+    assert.match(await rows.locator('.chat-ledger-note').innerText(), /已观察到代理请求.*暂未计入汇总/);
     assert.equal(await frame.locator('#stats-usd-billing-note').innerText(), '订阅账单另算。');
     console.log('recorded zeros show neutral labels and units, while missing summary fields hide units');
 
@@ -613,6 +638,88 @@ async function exerciseManyChats(page, originalIndex) {
     assert.deepEqual(narrow, { columns: 2, withinWidth: true, inclusionVisible: true });
     await page.setViewportSize({ width: 1100, height: 900 });
     console.log('35-chat totals, pagination, search, missing and zero fields, short IDs and narrow layout passed');
+}
+
+async function exerciseRouteStatus(page) {
+    const frame = page.frameLocator('iframe');
+    const refresh = frame.getByRole('button', { name: '刷新', exact: true });
+    const connect = frame.locator('#connect');
+    const feedback = frame.locator('#feedback');
+    const restartReceipt = '配置已更新。退出并重新打开 Codex 后生效。';
+    const configFile = join(codex, 'config.toml');
+    const chainState = (state) => frame.locator(`#chain-health[data-state="${state}"]`);
+    const healthy = chainState('healthy');
+    const checking = chainState('checking');
+    const unavailable = chainState('unavailable');
+
+    assert.equal(await connect.textContent(), '接入上下文压缩');
+    const start = upstreamReads.length;
+    forwardingMode = 'timeout-once';
+    await refresh.click();
+    await checking.waitFor({ timeout: 7_000 });
+    assert.equal(await checking.textContent(), '复查中');
+    assert.equal(await connect.isDisabled(), true);
+    await healthy.waitFor({ timeout: 7_000 });
+    const reads = upstreamReads.slice(start);
+    assert.deepEqual(reads.slice(0, 2), ['forwarding-start', 'forwarding-end']);
+    assert.deepEqual(reads.slice(2, 4).sort(), ['savings', 'threshold']);
+    assert.deepEqual(reads.slice(4), ['forwarding-start', 'forwarding-end']);
+    assert.deepEqual(apiPosts, []);
+    assert.deepEqual(await readFile(configFile), config);
+    console.log('a single forwarding timeout rechecks without another statistics read or write');
+
+    forwardingMode = 'offline';
+    await connect.click();
+    await checking.waitFor({ timeout: 7_000 });
+    assert.match(await feedback.textContent(), /本次接入的转发检查未通过/);
+    assert.deepEqual(await readFile(configFile), config);
+    assert.deepEqual(apiPosts, ['/api/connect']);
+    forwardingMode = 'healthy';
+    await frame.locator('#connect:enabled').waitFor({ timeout: 7_000 });
+    assert.deepEqual(apiPosts, ['/api/connect'], 'recovery must not replay the failed write');
+
+    await connect.click();
+    await frame.getByRole('button', { name: '已接入上下文压缩', exact: true }).waitFor();
+    assert.equal(await connect.isDisabled(), true);
+    assert.equal(await feedback.textContent(), restartReceipt);
+    const prefix = 'http://127.0.0.1:8787/bili/';
+    const connected = Buffer.from(config.toString().replaceAll('http://127.0.0.1:3425/', prefix + 'http://127.0.0.1:3425/'));
+    assert.deepEqual(await readFile(configFile), connected);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
+
+    const outageReadStart = upstreamReads.length;
+    forwardingMode = 'offline';
+    await checking.waitFor({ timeout: 24_000 });
+    await unavailable.waitFor({ timeout: 7_000 });
+    assert.equal(await unavailable.textContent(), '不可用');
+    assert.equal(await frame.locator('#bili-health').textContent(), '正常');
+    assert.equal(await frame.locator('#magpie-health').textContent(), '正常');
+    assert.equal(await feedback.textContent(), restartReceipt);
+    assert.ok(upstreamReads.slice(outageReadStart).every((event) => event.startsWith('forwarding-')));
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
+
+    await frame.getByRole('button', { name: '恢复 Magpie 直连', exact: true }).click();
+    forwardingMode = 'timeout-offline-once';
+    await page.waitForRequest((request) => request.method() === 'GET'
+        && new URL(request.url()).pathname === '/api/status', { timeout: 7_000 });
+    const confirm = frame.getByRole('button', { name: '确认切换直连', exact: true });
+    assert.equal(await confirm.isEnabled(), true, 'an in-flight health check must not lock the dialog');
+    await confirm.click();
+    await frame.locator('#route-state[data-state="direct"]').waitFor();
+    assert.deepEqual(await readFile(configFile), config);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
+
+    biliHealthy = false;
+    forwardingMode = 'healthy';
+    await healthy.waitFor({ timeout: 7_000 });
+    assert.equal(await frame.locator('#bili-health').textContent(), '不可用');
+    assert.equal(await connect.isDisabled(), true, 'forwarding alone must not enable the connect write');
+    biliHealthy = true;
+    await frame.locator('#connect:enabled').waitFor({ timeout: 7_000 });
+    assert.equal(await connect.textContent(), '接入上下文压缩');
+    assert.equal(await feedback.textContent(), restartReceipt);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
+    console.log('automatic outage detection, unlocked fallback, read-only recovery and action receipts passed');
 }
 
 function runNative() {
@@ -730,6 +837,10 @@ try {
     const artifacts = await readdir(join(dataDirectory, 'CodexBiliMagpieRoute'));
     assert.deepEqual(artifacts, ['panel-signing.key']);
     console.log('read-only recovery passed: zero POST, original Codex bytes, only a signing key');
+
+    if (windowsPage) {
+        await exerciseRouteStatus(windowsPage);
+    }
 } finally {
     try {
         await closeBrowser?.();

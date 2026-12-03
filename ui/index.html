@@ -9,8 +9,8 @@
     <title>Codex 上下文压缩</title>
     <link rel="stylesheet" href="/style.css?v=19">
     <script defer src="/launch-url.js?v=1"></script>
-    <script defer src="/app.js?v=16"></script>
-    <script defer src="/metrics.js?v=19"></script>
+    <script defer src="/app.js?v=17"></script>
+    <script defer src="/metrics.js?v=20"></script>
 </head>
 <body>
     <main>
@@ -106,7 +106,7 @@
                 <li class="chat-row">
                     <div class="chat-heading">
                         <h3 class="chat-title"></h3>
-                        <p class="chat-request">最近可核实请求 <time></time></p>
+                        <p class="chat-request">最近经代理的请求 <time></time></p>
                     </div>
                     <dl class="health session-stats">
                         <div>
@@ -150,12 +150,12 @@
                 </div>
             </dl>
             <div class="actions">
-                <button id="connect" type="button" class="button primary" disabled>两条线路一起接入</button>
+                <button id="connect" type="button" class="button primary" disabled>接入上下文压缩</button>
                 <button id="disconnect" type="button" class="button secondary" aria-haspopup="dialog" disabled>
                     恢复 Magpie 直连
                 </button>
             </div>
-            <p class="hint">两条线路分别用于 Codex 登录和 Magpie 供应商。切换后重开正在运行的 Codex。</p>
+            <p class="hint">Codex 登录和 Magpie 供应商各有一个配置地址。每个请求只走当前所用的入口。切换后请重开 Codex。</p>
             <p id="feedback" class="hint" role="status"></p>
             <details>
                 <summary>查看线路地址</summary>
@@ -193,7 +193,7 @@
     <dialog id="disconnect-dialog" class="route-dialog" aria-labelledby="disconnect-title"
         aria-describedby="disconnect-risk disconnect-instructions disconnect-recovery">
         <h2 id="disconnect-title">切换到 Magpie 直连？</h2>
-        <p id="disconnect-risk">切换会更新 Codex 的两条线路。直连后，旧聊天可能因历史过长而报错。</p>
+        <p id="disconnect-risk">切换会把 Codex 的两处地址恢复为 Magpie 直连。旧聊天可能因历史过长而报错。</p>
         <p id="disconnect-instructions">想继续旧聊天，可在切换前尝试 <code>/compact</code>。billion-context 可能接管压缩，
             即使显示压缩完成，切到直连后仍可能超出上下文窗口。</p>
         <p id="disconnect-recovery">直连后如果报上下文超限，请重新接入 billion-context，重开 Codex 后回到原聊天。

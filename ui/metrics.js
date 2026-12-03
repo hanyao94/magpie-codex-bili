@@ -37,7 +37,7 @@ const metrics = (() => {
     const ledgerNotes = {
         included: '计入汇总',
         unverified_same_id: '同 ID 代理账本原值，归属待核实，未计入汇总。',
-        incomplete_ledger: '缺少完整的原始账本，未计入汇总。',
+        incomplete_ledger: '已观察到代理请求。账本尚不完整，暂未计入汇总。',
     };
     let currentThreshold = null;
     let thresholdFresh = false;

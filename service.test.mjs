@@ -210,7 +210,7 @@ test('both HTML documents serve the same versioned launch guard', async (context
     assert.match(launcher, /src="launch-url\.js\?v=1"[\s\S]*src="boot\.js\?v=10"/);
 
     const { html } = await loadPage(run.origin);
-    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=16"/);
+    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=17"/);
     const asset = await send(run.origin + '/launch-url.js?v=1', { headers: {} });
     assert.equal(asset.response.statusCode, 200);
     assert.equal(asset.text, source);

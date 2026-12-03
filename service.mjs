@@ -12,11 +12,11 @@ const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v20';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v21';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/app.js?v=16', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/metrics.js?v=19', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/app.js?v=17', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/metrics.js?v=20', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
     { path: '/style.css?v=19', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
 const READS = new Set(['/api/status', '/api/savings', '/api/threshold']);
