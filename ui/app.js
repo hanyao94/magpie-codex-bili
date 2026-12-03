@@ -324,11 +324,12 @@ async function update(action) {
     const confirmed = await readStatus();
     if (needsConfirmation) {
         const expected = action === 'connect' ? 'connected' : 'direct';
-        message = confirmed
-            ? (currentRoute === expected
+        message = '切换结果暂未确认。请先刷新核对当前线路。';
+        if (confirmed) {
+            message = currentRoute === expected
                 ? '已读回目标线路。退出并重新打开 Codex 后生效。'
-                : '已读回配置，尚未切换到目标线路。可重新操作。')
-            : '切换结果暂未确认。请先刷新核对当前线路。';
+                : '已读回配置，尚未切换到目标线路。可重新操作。';
+        }
     }
 
     routeActionMessage = message;
