@@ -4,15 +4,19 @@ Windows 和 macOS 的 Magpie 桌面插件，支持按聊天查看折叠次数和
 
 ## 安装
 
-Windows 和 macOS 都可以在 Magpie 的「插件 → 发现」中搜索 codex-bili-magpie-route，也可以通过 Magpie CLI 安装：
+Windows 和 macOS 都可以在 Magpie 的「插件 → 发现」中搜索 codex-bili-magpie-route，也可以通过 Magpie CLI 安装。Magpie 从 npm 安装时会一并安装插件声明的依赖。
 
 ```sh
 magpie plugin add npm:codex-bili-magpie-route
 ```
 
 1. 确认 Codex 已配置 Magpie 的登录和自定义供应商。两处地址应为下表的直连形式，或已经通过 billion-context 接入。Magpie 监听 `127.0.0.1:3425`，共享代理监听 `127.0.0.1:8787`。
-2. 在 Magpie 的插件设置中选择从本地文件夹安装，选中包含 `package.json` 的项目根目录。也可以在终端执行 `magpie plugin add "<插件目录的绝对路径>"`。
-3. 打开 Magpie 侧栏的 **Codex 上下文压缩**。首次打开会启动仅监听 `127.0.0.1:3488` 的本地服务。该目录需要可写，以便插件把端口启动结果传给页面。插件使用 Magpie 提供的 Bun 运行环境。macOS 原生 WKWebView 和 Windows Edge 沙盒的验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
+2. 如需从本地文件夹安装，在 Magpie 的插件设置中选中包含 `package.json` 的项目根目录，也可以运行 `magpie plugin add "<插件目录的绝对路径>"`。在 Windows 上，登记本地目录前先进入该目录运行 `bun install --ignore-scripts`，将固定版本的 `billion-context` 安装到插件自己的 `node_modules`。
+3. 在 Magpie 侧栏打开 **Codex 上下文压缩**。面板服务监听 `127.0.0.1:3488`，插件目录需要可写，以便服务把端口启动结果传给页面。插件使用 Magpie 提供的 Bun。macOS 原生 WKWebView 和 Windows Edge 沙盒的验收记录见 GitHub Actions 的 `Desktop compatibility` 工作流。
+
+Windows 安装后，桌面面板服务就绪时会立即登记并运行当前用户的登录任务。任务用 Magpie 的 Bun 启动插件依赖的 `billion-context@0.1.218`，保留该用户已有的代理配置、账本和日志目录。端口 `127.0.0.1:8787` 由其他服务监听时，任务等端口释放后再启动代理。代理意外退出后，任务会重试。首次启动期间，打开的面板会继续刷新连接状态。
+
+在 Magpie 桌面设置中启用开机启动，让 Magpie 网关随 Windows 用户登录恢复。任务计划程序里可查看 `CodexBiliMagpieRoute-8787-<当前用户 SID>`。恢复任务的运行记录在 `%LOCALAPPDATA%\CodexBiliMagpieRoute\proxy-recovery\proxy-recovery.log`。macOS 继续使用已有的共享代理。
 
 Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 Magpie 用户配置即可继续使用。如果移动了目录，移除旧登记后选择新目录。
 
@@ -62,13 +66,18 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 1. 在插件页点击 **恢复 Magpie 直连**，阅读提示后确认切换。刷新后展开 **查看线路地址**，确认两条地址都直接指向 Magpie。
 2. 退出并重新打开 Codex。然后在 Magpie 的插件设置中移除该插件，或执行 `magpie plugin rm codex-bili-magpie-route`。若用本地路径安装后 CLI 显示的标识不同，使用 `magpie plugin list` 找到对应条目。
-3. 页面无法打开时，可以手动把表中两处地址改成直连值。仅在需要恢复整份旧配置时使用对应备份，以免覆盖备份之后的其他设置。
+3. Windows 上若要关闭插件登记的代理恢复任务，在当前用户的 PowerShell 中执行以下命令。
 
-插件关闭后，Codex 仍使用最后保存的线路。共享 billion-context 服务由 Magpie 管理。
+```powershell
+$runner = Join-Path $env:LOCALAPPDATA 'CodexBiliMagpieRoute\proxy-recovery\proxy-windows.ps1'
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -Mode Remove
+```
+
+页面无法打开时，可以手动把表中两处地址改成直连值。仅在需要恢复整份旧配置时使用对应备份，以免覆盖备份之后的其他设置。Codex 会继续使用最后保存的线路。
 
 ## 隔离验证
 
-在插件项目目录运行 `bun test`。测试覆盖明细和汇总共用计入口径、原始 ID 去重、主账本归属冲突、零值与可选字段覆盖、CLI 与未列出账本排除、有界索引与归档，以及统计恢复、线路、鉴权和阈值行为。
+在插件项目目录运行 `bun test`。测试覆盖明细和汇总共用计入口径、原始 ID 去重、主账本归属冲突、零值与可选字段覆盖、CLI 与未列出账本排除、有界索引与归档，以及统计恢复、线路、鉴权、阈值和 Windows 代理恢复行为。
 
 运行 `npm pack --pack-destination <临时目录>`，解包后将 `MAGPIE_PROBE_PACKAGE_DIR` 指向其中的 `package` 目录。`Desktop compatibility` 工作流在 Windows 上使用 Edge 沙盒，在 macOS 上使用 AppKit 承载的原生 WKWebView。两边复用 `checks/desktop-probe.mjs`，使用模拟代理、临时 Codex 配置及代理日志归档，验证两条聊天逐项对账、已核实的零用量交叉转发、冲突排除、纯文本标题、排序、统计和服务恢复，以及零 POST 和 Codex 配置字节核对。
 

@@ -1,11 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
+import { DESKTOP_PORT, installProxyRecovery } from './proxy-recovery.mjs';
 import { isRouteServiceRunning, startRouteService } from './service.mjs';
 
-const DESKTOP_PORT = 3488;
 const READY_INTERVAL_MS = 2000;
+const RECOVERY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const STARTUP_DIRECTORY = new URL('./page/.runtime/', import.meta.url);
 
 export async function loadDesktopPageSecret(dataDirectory = resolvePluginDirectories().dataDirectory) {
@@ -85,6 +87,27 @@ async function announceReady(server, port) {
     timer.unref();
 }
 
+export async function registerProxyRecovery(server, { install = installProxyRecovery, wait = delay } = {}) {
+    for (let attempt = 0; server.listening; attempt++) {
+        try {
+            await install(DESKTOP_PORT);
+            return;
+        } catch {
+            if (!server.listening) {
+                return;
+            }
+
+            const retryDelay = RECOVERY_RETRY_DELAYS_MS[attempt];
+            if (retryDelay === undefined) {
+                console.error('[codex-bili-magpie-route] WINDOWS_PROXY_RECOVERY_FAILED');
+                return;
+            }
+
+            await wait(retryDelay, undefined, { ref: false });
+        }
+    }
+}
+
 async function start(port) {
     let server;
     try {
@@ -106,6 +129,7 @@ async function start(port) {
 
         if (port === DESKTOP_PORT) {
             await announceReady(server, port);
+            void registerProxyRecovery(server);
         }
     } catch (error) {
         server?.close();

@@ -1,6 +1,6 @@
 {
   "name": "codex-bili-magpie-route",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "license": "MIT",
   "repository": "github:hanyao94/magpie-codex-bili",
   "description": "在 Windows 和 macOS Magpie 中管理 Codex 的 billion-context 路由",
@@ -21,6 +21,8 @@
     "route-config.mjs",
     "plugin-paths.mjs",
     "bili.mjs",
+    "proxy-recovery.mjs",
+    "proxy-windows.ps1",
     "proxy-history.mjs",
     "codex-chat-index.mjs",
     "page/index.html",
@@ -33,6 +35,9 @@
   ],
   "scripts": {
     "test": "bun test"
+  },
+  "dependencies": {
+    "billion-context": "0.1.218"
   },
   "engines": {
     "magpie": ">=0.1.5256"
