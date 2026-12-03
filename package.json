@@ -18,6 +18,7 @@
   "files": [
     "index.mjs",
     "service.mjs",
+    "gateway-switch.mjs",
     "route-config.mjs",
     "plugin-paths.mjs",
     "bili.mjs",

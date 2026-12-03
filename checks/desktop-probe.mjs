@@ -55,6 +55,7 @@ let additionalSessions = [];
 let statisticsUnavailable = false;
 let forwardingMode = 'healthy';
 let biliHealthy = true;
+let gatewayMode = { version: 1, mode: 'direct', generation: 0 };
 let threshold = 50_000;
 let closeBrowser;
 let nativeWindow;
@@ -175,6 +176,14 @@ function checkTwoChatSummary(panel, firstFolds, hasConflict) {
 
 async function fakeFetch(address, options) {
     const url = String(address);
+    if (url === 'http://127.0.0.1:3425/__magpie/codex-bili') {
+        if (options?.method === 'POST') {
+            const next = JSON.parse(options.body);
+            assert.equal(next.generation, gatewayMode.generation);
+            gatewayMode = { version: 1, mode: next.mode, generation: next.generation + 1 };
+        }
+        return Response.json(gatewayMode);
+    }
     assert.equal(options?.method ?? 'GET', 'GET', 'unexpected write to simulated upstream');
     if (url === 'http://127.0.0.1:8787/__bili/config') {
         upstreamReads.push('threshold');
@@ -645,14 +654,15 @@ async function exerciseRouteStatus(page) {
     const refresh = frame.getByRole('button', { name: '刷新', exact: true });
     const connect = frame.locator('#connect');
     const feedback = frame.locator('#feedback');
-    const restartReceipt = '配置已更新。退出并重新打开 Codex 后生效。';
+    const compressionReceipt = '下一轮将启用上下文压缩。';
+    const directReceipt = '下一轮将直连 Magpie。';
     const configFile = join(codex, 'config.toml');
     const chainState = (state) => frame.locator(`#chain-health[data-state="${state}"]`);
     const healthy = chainState('healthy');
     const checking = chainState('checking');
     const unavailable = chainState('unavailable');
 
-    assert.equal(await connect.textContent(), '接入上下文压缩');
+    assert.equal(await connect.textContent(), '启用上下文压缩');
     const start = upstreamReads.length;
     forwardingMode = 'timeout-once';
     await refresh.click();
@@ -679,12 +689,10 @@ async function exerciseRouteStatus(page) {
     assert.deepEqual(apiPosts, ['/api/connect'], 'recovery must not replay the failed write');
 
     await connect.click();
-    await frame.getByRole('button', { name: '已接入上下文压缩', exact: true }).waitFor();
+    await frame.locator('#route-state[data-state="compression"]').waitFor();
     assert.equal(await connect.isDisabled(), true);
-    assert.equal(await feedback.textContent(), restartReceipt);
-    const prefix = 'http://127.0.0.1:8787/bili/';
-    const connected = Buffer.from(config.toString().replaceAll('http://127.0.0.1:3425/', prefix + 'http://127.0.0.1:3425/'));
-    assert.deepEqual(await readFile(configFile), connected);
+    assert.equal(await feedback.textContent(), compressionReceipt);
+    assert.deepEqual(await readFile(configFile), config);
     assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
 
     const outageReadStart = upstreamReads.length;
@@ -694,17 +702,11 @@ async function exerciseRouteStatus(page) {
     assert.equal(await unavailable.textContent(), '不可用');
     assert.equal(await frame.locator('#bili-health').textContent(), '正常');
     assert.equal(await frame.locator('#magpie-health').textContent(), '正常');
-    assert.equal(await feedback.textContent(), restartReceipt);
+    assert.equal(await feedback.textContent(), compressionReceipt);
     assert.ok(upstreamReads.slice(outageReadStart).every((event) => event.startsWith('forwarding-')));
     assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
 
-    await frame.getByRole('button', { name: '恢复 Magpie 直连', exact: true }).click();
-    forwardingMode = 'timeout-offline-once';
-    await page.waitForRequest((request) => request.method() === 'GET'
-        && new URL(request.url()).pathname === '/api/status', { timeout: 7_000 });
-    const confirm = frame.getByRole('button', { name: '确认切换直连', exact: true });
-    assert.equal(await confirm.isEnabled(), true, 'an in-flight health check must not lock the dialog');
-    await confirm.click();
+    await frame.getByRole('button', { name: '切到 Magpie 直连', exact: true }).click();
     await frame.locator('#route-state[data-state="direct"]').waitFor();
     assert.deepEqual(await readFile(configFile), config);
     assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
@@ -716,8 +718,8 @@ async function exerciseRouteStatus(page) {
     assert.equal(await connect.isDisabled(), true, 'forwarding alone must not enable the connect write');
     biliHealthy = true;
     await frame.locator('#connect:enabled').waitFor({ timeout: 7_000 });
-    assert.equal(await connect.textContent(), '接入上下文压缩');
-    assert.equal(await feedback.textContent(), restartReceipt);
+    assert.equal(await connect.textContent(), '启用上下文压缩');
+    assert.equal(await feedback.textContent(), directReceipt);
     assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
     console.log('automatic outage detection, unlocked fallback, read-only recovery and action receipts passed');
 }

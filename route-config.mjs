@@ -122,10 +122,10 @@ function applyEdits(original, before, routes, connect) {
     return next;
 }
 
-export async function checkRouteHealth(fetcher) {
+export async function checkRouteHealth(fetcher, timeout = 2000) {
     async function probe(url, isHealthy) {
         try {
-            const result = await fetcher(url, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+            const result = await fetcher(url, { signal: AbortSignal.timeout(timeout), redirect: 'error' });
             return result.ok && isHealthy(await result.json());
         } catch {
             return false;

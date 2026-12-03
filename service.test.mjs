@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -6,12 +7,16 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { loadDesktopPageSecret } from './index.mjs';
+import { createRouteConfig } from './route-config.mjs';
 import { isRouteServiceRunning, startRouteService } from './service.mjs';
 
 const directLogin = 'http://127.0.0.1:3425/backend-api/codex';
 const directProvider = 'http://127.0.0.1:3425/v1';
 const biliPrefix = 'http://127.0.0.1:8787/bili/';
 const syntheticSecret = 'synthetic-test-secret';
+const pageKey = Buffer.alloc(32, 42);
+const gatewayStatus = 'http://127.0.0.1:3425/__magpie/codex-bili';
+const directMode = { version: 1, mode: 'direct', generation: 0 };
 const original = Buffer.from([
     '\uFEFFmodel = "keep-model"',
     'openai_base_url = "' + directLogin + '" # keep this comment',
@@ -82,6 +87,12 @@ async function fixture(context, initial = original, {
     platform = process.platform,
     explicitHome = true,
     localAppData = true,
+    gatewayAvailable = true,
+    initialMode = directMode,
+    checkpointFixture,
+    commitDelay = 0,
+    commitError,
+    requiredSession,
 } = {}) {
     const temp = await mkdtemp(join(tmpdir(), 'codex-bili-magpie-test-'));
     context.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
@@ -103,9 +114,33 @@ async function fixture(context, initial = original, {
         CODEX_HOME: explicitHome ? explicitConfig : undefined,
         LOCALAPPDATA: localAppData ? localData : undefined,
     };
-    async function fetcher(url) {
+    let gateway = initialMode;
+    const commits = [];
+    async function fetcher(url, options) {
+        if (url === gatewayStatus) {
+            if (!gatewayAvailable) {
+                return new Response(null, { status: 404 });
+            }
+            if (options?.method === 'POST') {
+                const signature = createHmac('sha256', pageKey)
+                    .update('codex-bili-switch-v1:').update(options.body).digest('hex');
+                assert.equal(options.headers['X-Magpie-Codex-Bili-Signature'], signature);
+                const next = JSON.parse(options.body);
+                commits.push(next);
+                if (next.generation !== gateway.generation || commitError) {
+                    return Response.json({ error: commitError ?? 'gateway_generation_changed', gateway }, { status: 409 });
+                }
+                if (next.mode === 'direct' && requiredSession && !next.checkpoints?.[requiredSession]) {
+                    return Response.json({ error: 'checkpoint_missing', gateway }, { status: 409 });
+                }
+
+                await new Promise((resolve) => setTimeout(resolve, commitDelay));
+                gateway = { version: 1, mode: next.mode, generation: next.generation + 1 };
+            }
+            return Response.json(gateway);
+        }
         const { online } = JSON.parse(await readFile(probe, 'utf8'));
-        if (!online) {
+        if (!online && url !== 'http://127.0.0.1:3425/') {
             throw new Error('isolated health probe unavailable');
         }
 
@@ -116,11 +151,17 @@ async function fixture(context, initial = original, {
         if (url.endsWith('/__bili/health')) {
             return Response.json({ ok: true, secret: syntheticSecret });
         }
+        if (url.endsWith('/__bili/sessions')) {
+            return Response.json({ sessions: checkpointFixture ? [checkpointFixture.session] : [] });
+        }
+        if (checkpointFixture && url.endsWith('/' + checkpointFixture.session.id + '/detail')) {
+            return Response.json(checkpointFixture.detail);
+        }
 
         return Response.json({ name: 'magpie', secret: syntheticSecret });
     }
 
-    const server = await startRouteService({ port: 0, env, home, platform, fetcher });
+    const server = await startRouteService({ port: 0, env, home, platform, fetcher, pageSecret: pageKey });
     context.after(() => new Promise((resolve, reject) => {
         server.close((error) => {
             if (error) {
@@ -147,6 +188,11 @@ async function fixture(context, initial = original, {
         origin,
         token,
         env,
+        data,
+        home,
+        platform,
+        fetcher,
+        commits,
         async setOnline(online) {
             await writeFile(probe, JSON.stringify({ online }));
         },
@@ -210,7 +256,7 @@ test('both HTML documents serve the same versioned launch guard', async (context
     assert.match(launcher, /src="launch-url\.js\?v=1"[\s\S]*src="boot\.js\?v=10"/);
 
     const { html } = await loadPage(run.origin);
-    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=17"/);
+    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=18"/);
     const asset = await send(run.origin + '/launch-url.js?v=1', { headers: {} });
     assert.equal(asset.response.statusCode, 200);
     assert.equal(asset.text, source);
@@ -223,15 +269,17 @@ test('the two platforms use the expected Codex and backup paths for explicit and
             const run = await fixture(context, original, { platform, explicitHome, localAppData: explicitHome });
             assert.equal((await run.api('threshold')).data.growthTokens, 85_000);
             assert.equal((await run.api('status')).data.routes.length, 2);
-            assert.equal((await run.api('connect', 'POST')).status, 200);
+            const { env, home, fetcher } = run;
+            const migration = createRouteConfig({ env, home, platform, fetcher });
+            await migration.switch('on');
             await run.verifyConfig(connected, 1, { on: original });
-            assert.equal((await run.api('disconnect', 'POST')).status, 200);
+            await migration.switch('off');
             await run.verifyConfig(original, 2, { on: original, off: connected });
         }
     }
 });
 
-test('opening and refreshing are read-only, and switching restores the original bytes', async (context) => {
+test('switching commits and reads the gateway mode while both Codex routes remain fixed', async (context) => {
     const run = await fixture(context);
     const before = await run.api('status');
     assert.equal(before.status, 200);
@@ -239,33 +287,40 @@ test('opening and refreshing are read-only, and switching restores the original 
     assert.deepEqual(before.data.health, { billionContext: true, magpie: true, fullPath: true });
     await run.verifyConfig(original, 0);
 
-    assert.deepEqual(await run.api('connect', 'POST'), { status: 200, data: { changed: true } });
-    await run.verifyConfig(connected, 1);
+    assert.deepEqual(before.data.gateway, directMode);
+    const compression = { version: 1, mode: 'compression', generation: 1 };
+    assert.deepEqual(await run.api('connect', 'POST'), { status: 200, data: { changed: true, gateway: compression } });
+    await run.verifyConfig(original, 0);
     const after = await run.api('status');
-    assert.deepEqual(after.data.routes.map(({ route }) => route), [
-        biliPrefix + directLogin,
-        biliPrefix + directProvider,
-    ]);
+    assert.deepEqual(after.data.gateway, compression);
+    assert.deepEqual(after.data.routes, before.data.routes);
 
-    assert.deepEqual(await run.api('connect', 'POST'), { status: 200, data: { changed: false } });
-    await run.verifyConfig(connected, 1);
-    assert.deepEqual(await run.api('disconnect', 'POST'), { status: 200, data: { changed: true } });
-    await run.verifyConfig(original, 2);
+    assert.deepEqual(await run.api('connect', 'POST'), { status: 200, data: { changed: false, gateway: compression } });
+    assert.deepEqual(await run.api('disconnect', 'POST'), {
+        status: 200,
+        data: { changed: true, gateway: { ...directMode, generation: 2 } },
+    });
+    await run.verifyConfig(original, 0);
     assert.deepEqual((await run.api('status')).data.routes, before.data.routes);
 });
 
-test('an unhealthy proxy blocks connect and permits restoring direct routes', async (context) => {
+test('an unhealthy proxy blocks compression and an unsupported gateway cannot change the routes', async (context) => {
     const run = await fixture(context);
     await run.setOnline(false);
 
-    assert.deepEqual(await run.api('connect', 'POST'), { status: 503, data: { error: 'chain_unavailable' } });
+    assert.deepEqual(await run.api('connect', 'POST'), {
+        status: 503,
+        data: { error: 'chain_unavailable', gateway: directMode },
+    });
     await run.verifyConfig(original, 0);
     const offline = await run.api('status');
-    assert.deepEqual(offline.data.health, { billionContext: false, magpie: false, fullPath: false });
+    assert.deepEqual(offline.data.health, { billionContext: false, magpie: true, fullPath: false });
 
-    await writeFile(run.config, connected);
-    assert.deepEqual(await run.api('disconnect', 'POST'), { status: 200, data: { changed: true } });
-    await run.verifyConfig(original, 1);
+    const old = await fixture(context, original, { gatewayAvailable: false });
+    assert.equal((await old.api('status')).data.gatewayError, 'gateway_unsupported');
+    assert.deepEqual(await old.api('connect', 'POST'), { status: 503, data: { error: 'gateway_unsupported' } });
+    await old.verifyConfig(original, 0);
+    assert.deepEqual(run.commits, []);
 });
 
 test('unknown configured addresses are never returned or changed', async (context) => {
@@ -274,11 +329,171 @@ test('unknown configured addresses are never returned or changed', async (contex
 
     assert.deepEqual((await run.api('status')).data, {
         error: 'route_conflict',
+        gateway: directMode,
         health: { billionContext: true, magpie: true, fullPath: true },
     });
-    assert.deepEqual(await run.api('connect', 'POST'), { status: 409, data: { error: 'route_conflict' } });
-    assert.deepEqual(await run.api('disconnect', 'POST'), { status: 409, data: { error: 'route_conflict' } });
+    const conflict = { status: 409, data: { error: 'route_conflict', gateway: directMode } };
+    assert.deepEqual(await run.api('connect', 'POST'), conflict);
+    assert.deepEqual(await run.api('disconnect', 'POST'), conflict);
     await run.verifyConfig(unexpected, 0);
+});
+
+test('concurrent presses for the same mode share one gateway commit', async (context) => {
+    const run = await fixture(context, original, { commitDelay: 50 });
+    const first = run.api('connect', 'POST');
+    const second = run.api('connect', 'POST');
+    const results = await Promise.all([first, second]);
+    assert.deepEqual(results, [
+        { status: 200, data: { changed: true, gateway: { version: 1, mode: 'compression', generation: 1 } } },
+        { status: 200, data: { changed: true, gateway: { version: 1, mode: 'compression', generation: 1 } } },
+    ]);
+    assert.equal(run.commits.length, 1);
+    await run.verifyConfig(original, 0);
+});
+
+const originalThread = '019a3bbb-f751-79fb-8cf1-812fc7a4c6f0';
+const originalAssistant = 'The original report was committed in deadbeef.';
+const compressionMode = { version: 1, mode: 'compression', generation: 9 };
+
+function checkpointFixture(answer = originalAssistant) {
+    const session = {
+        id: originalThread,
+        protocol: 'responses',
+        upstreamOrigin: 'http://127.0.0.1:3425',
+        requests: 25,
+        foldCount: 3,
+    };
+    const detail = {
+        ...session,
+        handoffTruncated: false,
+        blockDetails: [{ active: true, blockId: 'b1', startRef: 'm1', endRef: 'm22' }],
+        handoffMd: [
+            '# billion-context session handoff',
+            '',
+            '- session id: ' + originalThread,
+            '',
+            '## Conversation (persisted folded snapshot, 12 messages)',
+            '',
+            '### assistant',
+            '',
+            answer,
+            '',
+            '## Compressed block summaries',
+            '',
+            'Earlier summaries',
+        ].join('\n'),
+    };
+    return { session, detail };
+}
+
+async function fixtureRollout(run) {
+    const folder = join(dirname(run.config), 'sessions', '2026', '12', '02');
+    await mkdir(folder, { recursive: true });
+    const meta = { type: 'session_meta', payload: { id: originalThread, model_provider: 'openai' } };
+    const turn = { type: 'turn_context', payload: { turn_id: 'turn-1', model: 'gpt-6.2-sol' } };
+    const reply = {
+        type: 'response_item',
+        payload: {
+            type: 'message',
+            role: 'assistant',
+            phase: 'final_answer',
+            status: 'completed',
+            content: [{ type: 'output_text', text: originalAssistant }],
+        },
+    };
+    const seq = (rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+    const paged = join(folder, 'rollout-2026-12-02T12-00-00-019a3bbb-f751-79fb-8cf1-812fc7a4c6f1.jsonl');
+    const history = seq([meta, turn, reply]);
+    await writeFile(join(folder, 'rollout-2026-12-02T00-00-00-' + originalThread + '.jsonl'), seq([meta]));
+    await writeFile(paged, history);
+    return { paged, history };
+}
+
+test('direct mode prepares a versioned checkpoint from a paginated original rollout', async (context) => {
+    const data = checkpointFixture(['> **Thinking...**', '', originalAssistant].join('\n'));
+    const run = await fixture(context, original, { initialMode: compressionMode, checkpointFixture: data });
+    const { paged, history } = await fixtureRollout(run);
+    assert.deepEqual(await run.api('disconnect', 'POST'), {
+        status: 200,
+        data: { changed: true, gateway: { version: 1, mode: 'direct', generation: 10 } },
+    });
+    const digest = run.commits[0].checkpoints[originalThread];
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    const file = originalThread + '-' + digest + '.json';
+    const contents = await readFile(join(run.data, 'CodexBiliMagpieRoute', 'gateway', 'checkpoints', file), 'utf8');
+    const hash = (value) => createHash('sha256').update(value).digest('hex');
+
+    assert.equal(hash(contents), digest);
+    assert.deepEqual(JSON.parse(contents), {
+        version: 1,
+        sessionId: originalThread,
+        entry: '/backend-api/codex',
+        anchor: hash(originalAssistant),
+        handoff: data.detail.handoffMd,
+        model: 'gpt-6.2-sol',
+        requests: 25,
+    });
+    assert.equal(await readFile(paged, 'utf8'), history);
+    await run.verifyConfig(original, 0);
+});
+
+test('a mismatching anchor and a failed gateway commit both preserve compression', async (context) => {
+    const mismatch = await fixture(context, original, {
+        initialMode: compressionMode,
+        checkpointFixture: checkpointFixture('A different assistant response.'),
+        requiredSession: originalThread,
+    });
+    await fixtureRollout(mismatch);
+    assert.deepEqual(await mismatch.api('disconnect', 'POST'), {
+        status: 409,
+        data: { error: 'checkpoint_missing', gateway: compressionMode },
+    });
+    assert.deepEqual(mismatch.commits[0].checkpoints, {});
+    assert.deepEqual(mismatch.commits[0].unverified, [originalThread]);
+
+    const refused = await fixture(context, original, {
+        initialMode: compressionMode,
+        checkpointFixture: checkpointFixture(),
+        commitError: 'gateway_commit_failed',
+    });
+    await fixtureRollout(refused);
+    assert.deepEqual(await refused.api('disconnect', 'POST'), {
+        status: 503,
+        data: { error: 'gateway_commit_failed', gateway: compressionMode },
+    });
+    assert.equal(refused.commits.length, 1);
+    await refused.verifyConfig(original, 0);
+});
+
+test('a newer incomplete export keeps the last verified checkpoint for the same conversation', async (context) => {
+    const data = checkpointFixture();
+    const run = await fixture(context, original, {
+        initialMode: compressionMode,
+        checkpointFixture: data,
+        requiredSession: originalThread,
+    });
+    await fixtureRollout(run);
+
+    assert.equal((await run.api('disconnect', 'POST')).data.gateway.mode, 'direct');
+    const originalDigest = run.commits[0].checkpoints[originalThread];
+    assert.match(originalDigest, /^[a-f0-9]{64}$/);
+    assert.equal((await run.api('connect', 'POST')).data.gateway.mode, 'compression');
+
+    data.detail.handoffTruncated = true;
+    assert.equal((await run.api('disconnect', 'POST')).data.gateway.mode, 'direct');
+    assert.deepEqual(run.commits[2].checkpoints, { [originalThread]: originalDigest });
+    assert.deepEqual(run.commits[2].unverified, []);
+});
+
+test('an unverifiable idle archive is recorded without blocking the direct mode', async (context) => {
+    const idle = await fixture(context, original, {
+        initialMode: compressionMode,
+        checkpointFixture: checkpointFixture('An incomplete export.'),
+    });
+    await fixtureRollout(idle);
+    assert.equal((await idle.api('disconnect', 'POST')).data.gateway.mode, 'direct');
+    assert.deepEqual(idle.commits[0].checkpoints, {});
+    assert.deepEqual(idle.commits[0].unverified, [originalThread]);
 });
 
 test('wrong hosts, origins, tokens, methods and arbitrary actions cannot write', async (context) => {

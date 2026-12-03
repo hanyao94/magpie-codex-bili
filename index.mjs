@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
 import { DESKTOP_PORT, installProxyRecovery } from './proxy-recovery.mjs';
@@ -11,7 +11,9 @@ const RECOVERY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const STARTUP_DIRECTORY = new URL('./page/.runtime/', import.meta.url);
 
 export async function loadDesktopPageSecret(dataDirectory = resolvePluginDirectories().dataDirectory) {
-    const directory = join(dataDirectory, 'CodexBiliMagpieRoute');
+    const directory = process.env.MAGPIE_CODEX_BILI_DIR
+        ? dirname(process.env.MAGPIE_CODEX_BILI_DIR)
+        : join(dataDirectory, 'CodexBiliMagpieRoute');
     const keyFile = join(directory, 'panel-signing.key');
     try {
         return await readPageSecret(keyFile);
@@ -111,7 +113,7 @@ export async function registerProxyRecovery(server, { install = installProxyReco
 async function start(port) {
     let server;
     try {
-        const pageSecret = port === DESKTOP_PORT ? await loadDesktopPageSecret() : undefined;
+        const pageSecret = await loadDesktopPageSecret();
         // Reload may briefly overlap the previous desktop host on the same port.
         for (let attempt = 0; ; attempt++) {
             try {
@@ -141,6 +143,10 @@ async function start(port) {
         } catch {
             console.error('[codex-bili-magpie-route] 无法保存插件服务启动状态。');
         }
+        if (busy && port === DESKTOP_PORT) {
+            // The previous Magpie host can keep the port while it drains its requests.
+            scheduleDesktopStart(port);
+        }
         console.error(
             busy
                 ? '[codex-bili-magpie-route] 端口 ' + port + ' 已被占用。'
@@ -150,6 +156,18 @@ async function start(port) {
 }
 
 let starting;
+let desktopRetry;
+
+function scheduleDesktopStart(port) {
+    if (desktopRetry) {
+        return;
+    }
+    desktopRetry = setTimeout(() => {
+        desktopRetry = undefined;
+        starting = start(port);
+    }, 5_000);
+    desktopRetry.unref();
+}
 
 export default {
     id: 'codex-bili-magpie-route',

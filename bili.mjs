@@ -6,6 +6,8 @@ const DEFAULT_GROWTH_TOKENS = 50_000;
 const MAX_GROWTH_TOKENS = 1_000_000;
 const USD_LEDGER_SCALE = 10_000;
 const LEDGER_FIELDS = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
+const CHECKPOINT_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
+const CHECKPOINT_REQUEST_TIMEOUT = 40_000;
 
 class BiliError extends Error {
     constructor(code) {
@@ -16,6 +18,33 @@ class BiliError extends Error {
 
 function isObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function checkpointJson(response) {
+    if (Number(response.headers.get('content-length')) > CHECKPOINT_RESPONSE_MAX_BYTES || !response.body) {
+        throw new BiliError('checkpoint_unavailable');
+    }
+    let size = 0;
+    const chunks = [];
+    const reader = response.body.getReader();
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) {
+                break;
+            }
+            size += value.byteLength;
+            if (size > CHECKPOINT_RESPONSE_MAX_BYTES) {
+                await reader.cancel();
+                throw new BiliError('checkpoint_unavailable');
+            }
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)));
 }
 
 function isThreshold(value) {
@@ -187,18 +216,19 @@ function parseConfig(raw) {
 }
 
 export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGIN, directories = {}) {
-    async function call(path, options = {}) {
+    async function call(path, options = {}, checkpoint = false) {
         try {
+            const deadline = AbortSignal.timeout(checkpoint ? CHECKPOINT_REQUEST_TIMEOUT : 4500);
             const response = await fetcher(origin + path, {
                 ...options,
                 redirect: 'error',
-                signal: AbortSignal.timeout(4500),
+                signal: options.signal ? AbortSignal.any([options.signal, deadline]) : deadline,
             });
             if (!response.ok) {
                 throw new BiliError(response.status === 409 ? 'threshold_conflict' : 'bili_unavailable');
             }
 
-            return await response.json();
+            return await (checkpoint ? checkpointJson(response) : response.json());
         } catch (error) {
             if (error instanceof BiliError) {
                 throw error;
@@ -219,6 +249,17 @@ export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGI
     }
 
     return {
+        async sessionsForCheckpoint(signal) {
+            const result = await call('/__bili/sessions', { signal }, true);
+            if (!Array.isArray(result?.sessions)) {
+                throw new BiliError('checkpoint_unavailable');
+            }
+
+            return result.sessions;
+        },
+        async sessionCheckpoint(id, signal) {
+            return call('/__bili/sessions/' + encodeURIComponent(id) + '/detail', { signal }, true);
+        },
         async savings() {
             const result = await call('/__bili/sessions');
             if (!Array.isArray(result?.sessions)) {

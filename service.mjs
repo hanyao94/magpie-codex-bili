@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createBiliClient } from './bili.mjs';
+import { createGatewaySwitch } from './gateway-switch.mjs';
 import { checkRouteHealth, createRouteConfig, RouteError } from './route-config.mjs';
 
 const HOST = '127.0.0.1';
@@ -12,17 +13,17 @@ const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v21';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v22';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/app.js?v=17', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/app.js?v=18', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
     { path: '/metrics.js?v=20', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/style.css?v=19', file: './ui/style.css', type: 'text/css; charset=utf-8' },
+    { path: '/style.css?v=20', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
 const READS = new Set(['/api/status', '/api/savings', '/api/threshold']);
 const ACTIONS = new Map([
-    ['/api/connect', 'on'],
-    ['/api/disconnect', 'off'],
+    ['/api/connect', 'compression'],
+    ['/api/disconnect', 'direct'],
 ]);
 
 function makePageTokens(secret = randomBytes(32)) {
@@ -111,6 +112,7 @@ export async function startRouteService({
     pageSecret,
 } = {}) {
     const routeConfig = createRouteConfig({ env, platform, home, fetcher });
+    const gateway = createGatewaySwitch({ fetcher, bili, pageSecret, env, platform, home });
     const tokens = makePageTokens(pageSecret);
     // A new listener can replace the old one between health checks without changing the version.
     const instance = randomBytes(16).toString('hex');
@@ -123,7 +125,7 @@ export async function startRouteService({
         return [path, { type, body }];
     })));
 
-    let switching = false;
+    let switching;
     let savingThreshold = false;
     let expectedHost = HOST + ':' + port;
     const handle = async (request, response) => {
@@ -277,30 +279,46 @@ export async function startRouteService({
         }
 
         if (path === '/api/status') {
-            const [routeResult, health] = await Promise.all([
+            const [routeResult, health, gatewayResult] = await Promise.all([
                 routeConfig.status()
                     .then((routes) => ({ routes }))
                     .catch((error) => ({ error: error instanceof RouteError ? error.code : 'helper_unavailable' })),
                 checkRouteHealth(fetcher),
+                gateway.get()
+                    .then((mode) => ({ gateway: mode }))
+                    .catch((error) => ({ gatewayError: error.code })),
             ]);
-            sendJson(response, 200, { ...routeResult, health });
+            sendJson(response, 200, { ...routeResult, ...gatewayResult, health });
             return;
         }
 
-        if (switching) {
+        if (switching && switching.mode !== action) {
             sendJson(response, 409, { error: 'switch_in_progress' });
             return;
         }
 
-        switching = true;
+        if (!switching) {
+            const change = async () => {
+                const routes = await routeConfig.status();
+                if (routes.some(({ mode }) => mode !== 'direct')) {
+                    throw new RouteError('fixed_routes_required');
+                }
+
+                return gateway.set(action);
+            };
+            const promise = change().finally(() => {
+                switching = undefined;
+            });
+            switching = { mode: action, promise };
+        }
         try {
-            sendJson(response, 200, await routeConfig.switch(action));
+            sendJson(response, 200, await switching.promise);
         } catch (error) {
             const reason = error instanceof RouteError ? error.code : 'helper_unavailable';
-            const code = reason === 'route_conflict' ? 409 : 503;
-            sendJson(response, code, { error: reason });
-        } finally {
-            switching = false;
+            const code = reason === 'route_conflict' || reason === 'fixed_routes_required'
+                || reason.startsWith('checkpoint_') ? 409 : 503;
+            const actual = await gateway.get().catch(() => undefined);
+            sendJson(response, code, { error: reason, gateway: actual });
         }
     };
 

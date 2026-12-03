@@ -213,8 +213,11 @@ meter::-moz-meter-bar { background: var(--fill); border-radius: 10px; }
     font-weight: 650;
 }
 
-.route-state[data-state="connected"] { color: var(--good); background: var(--good-bg); }
-.route-state[data-state="conflict"], .route-state[data-state="mixed"] {
+.route-state[data-state="compression"], .route-state[data-state="direct"] {
+    color: var(--good);
+    background: var(--good-bg);
+}
+.route-state[data-state="conflict"], .route-state[data-state="legacy"] {
     color: var(--warn);
     background: var(--warn-bg);
 }
@@ -237,20 +240,6 @@ meter::-moz-meter-bar { background: var(--fill); border-radius: 10px; }
 .button.secondary { border-color: var(--border); background: var(--panel); color: var(--text); }
 .button.secondary:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); }
 .button:disabled { opacity: .48; cursor: default; }
-
-.route-dialog {
-    width: min(100% - 32px, 470px);
-    padding: 22px;
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    background: var(--panel);
-    color: var(--text);
-}
-
-.route-dialog::backdrop { background: rgb(14 24 22 / 48%); }
-.route-dialog p { margin-top: 12px; color: var(--muted); }
-.route-dialog code { font-size: .95em; color: var(--text); }
-.dialog-actions { justify-content: flex-end; margin-top: 20px; }
 
 :where(button, input, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 

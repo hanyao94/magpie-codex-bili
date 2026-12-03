@@ -5,9 +5,6 @@ const refresh = document.querySelector('#refresh');
 const connectionStatus = document.querySelector('#connection-status');
 const connect = document.querySelector('#connect');
 const disconnect = document.querySelector('#disconnect');
-const disconnectDialog = document.querySelector('#disconnect-dialog');
-const disconnectCancel = document.querySelector('#disconnect-cancel');
-const disconnectConfirm = document.querySelector('#disconnect-confirm');
 const routeState = document.querySelector('#route-state');
 const loginRoute = document.querySelector('#login-route');
 const providerRoute = document.querySelector('#provider-route');
@@ -18,15 +15,26 @@ const feedback = document.querySelector('#feedback');
 
 const messages = {
     route_conflict: 'Codex 的路由地址与预期不一致。请检查配置后再重试。',
-    helper_unavailable: '无法读取或切换 Codex 路由。请检查 Codex 配置文件和插件。',
+    fixed_routes_required: 'Codex 仍使用旧代理地址。完成固定入口迁移后即可即时切换。',
+    helper_unavailable: '无法读取 Codex 路由。请检查 Codex 配置文件和插件。',
+    gateway_unsupported: '当前 Magpie 网关版本尚未接入即时切换。',
+    gateway_state_unavailable: '暂时无法读取网关生效模式。',
+    gateway_forbidden: '切换签名未通过，请重新打开面板后重试。',
+    gateway_commit_failed: '网关未能保存切换，请查看当前线路后重试。',
+    gateway_generation_changed: '线路已被另一操作更新，请查看当前线路后重试。',
+    gateway_turn_busy: '会话仍在处理请求，等当前轮结束后可以重试。',
+    checkpoint_missing: '旧会话的续聊资料缺失，切换未提交。',
+    checkpoint_unverified: '未能核对旧会话的续聊历史，切换未提交。',
+    checkpoint_unavailable: '暂时无法读取旧会话的续聊资料，切换未提交。',
+    checkpoint_over_budget: '旧会话的续聊资料超过预算，切换未提交。',
     chain_unavailable: '本次接入的转发检查未通过。请根据上方状态重试。',
     switch_in_progress: '正在执行另一次切换。请刷新后重试。',
     page_expired: '页面已过期，请刷新后重试。',
 };
 const routeLabels = {
-    connected: '2 / 2 条线路已接入',
-    direct: '2 / 2 条线路直连 Magpie',
-    mixed: '1 / 2 条线路已接入',
+    compression: '上下文压缩已启用',
+    direct: '已切到 Magpie 直连',
+    legacy: '仍使用旧代理地址',
     conflict: '地址冲突',
     unknown: '状态不可用',
 };
@@ -67,9 +75,8 @@ function panelAvailable() {
 function updateControls() {
     const routeLocked = busy || !panelAvailable() || !haveRoutes;
     refresh.disabled = busy;
-    connect.disabled = routeLocked || !chainReady || currentRoute === 'connected';
+    connect.disabled = routeLocked || !chainReady || currentRoute === 'compression';
     disconnect.disabled = routeLocked || currentRoute === 'direct';
-    disconnectConfirm.disabled = disconnect.disabled;
     metrics.updateControls();
 }
 
@@ -135,7 +142,7 @@ async function checkConnection() {
     try {
         const service = await readServiceMarker();
         const hasActiveOperation = busy || metrics.isSaving();
-        const mayNavigate = !hasActiveOperation && !disconnectDialog.open;
+        const mayNavigate = !hasActiveOperation;
         if (!service) {
             markDisconnected();
             if (launchUrl && mayNavigate && performance.now() - unreachableSince >= launchAfter) {
@@ -189,7 +196,7 @@ async function requestLocal(path, method = 'GET', body) {
             credentials: 'omit',
             cache: 'no-store',
             redirect: 'error',
-            signal: AbortSignal.timeout(method === 'GET' ? 7000 : 15000),
+            signal: AbortSignal.timeout(method === 'GET' ? 7000 : routeActionTimeout(path)),
         });
         data = await response.json();
     } catch {
@@ -229,16 +236,27 @@ function showHealth(element, healthy) {
     element.dataset.state = healthy ? 'healthy' : 'unavailable';
 }
 
-function showStatus({ routes, health, error }) {
-    haveRoutes = Array.isArray(routes);
+function routeActionTimeout(path) {
+    if (path === '/api/disconnect') {
+        return 120_000;
+    }
+    return path === '/api/connect' ? 45_000 : 15_000;
+}
+
+function showStatus({ routes, health, error, gateway, gatewayError }) {
+    const fixed = routes?.length === 2 && routes.every(({ mode }) => mode === 'direct');
+    haveRoutes = fixed && (gateway?.mode === 'compression' || gateway?.mode === 'direct');
     let state = error === 'route_conflict' ? 'conflict' : 'unknown';
     if (haveRoutes) {
-        state = routes[0].mode === routes[1].mode ? routes[0].mode : 'mixed';
+        state = gateway.mode;
+    } else if (routes?.some(({ mode }) => mode === 'connected')) {
+        state = 'legacy';
     }
     currentRoute = state;
     chainReady = health?.billionContext === true && health?.fullPath === true;
-    retryRouteStatus = error === 'helper_unavailable' || !chainReady || health?.magpie !== true;
-    connect.textContent = state === 'connected' ? '已接入上下文压缩' : '接入上下文压缩';
+    retryRouteStatus = error === 'helper_unavailable'
+        || gatewayError === 'gateway_state_unavailable' || !chainReady || health?.magpie !== true;
+    connect.textContent = '启用上下文压缩';
 
     loginRoute.textContent = routes?.[0]?.route ?? '—';
     providerRoute.textContent = routes?.[1]?.route ?? '—';
@@ -257,7 +275,7 @@ function showStatus({ routes, health, error }) {
         showHealth(chainHealth, health?.fullPath);
     }
 
-    return messages[error] ?? '';
+    return messages[error ?? (state === 'legacy' ? 'fixed_routes_required' : gatewayError)] ?? '';
 }
 
 async function readStatus() {
@@ -302,34 +320,22 @@ async function update(action) {
 
     routeActionVersion += 1;
     setBusy(true);
-    routeActionMessage = action === 'connect' ? '正在检查转发并接入…' : '正在恢复直连…';
+    routeActionMessage = action === 'connect' ? '切换中，正在检查压缩代理…' : '切换中，正在核对旧会话的续聊资料…';
     showFeedback();
 
     let message;
-    let needsConfirmation = false;
     try {
-        const { changed } = await requestLocal('/api/' + action, 'POST');
-        if (changed) {
-            message = '配置已更新。退出并重新打开 Codex 后生效。';
-        } else if (action === 'connect') {
-            message = '已经接入 billion-context，转发检查通过。';
-        } else {
-            message = '已经直连 Magpie。';
-        }
+        await requestLocal('/api/' + action, 'POST');
     } catch (error) {
         message = messages[error.message];
-        needsConfirmation = !message;
     }
 
     const confirmed = await readStatus();
-    if (needsConfirmation) {
-        const expected = action === 'connect' ? 'connected' : 'direct';
-        message = '切换结果暂未确认。请先刷新核对当前线路。';
-        if (confirmed) {
-            message = currentRoute === expected
-                ? '已读回目标线路。退出并重新打开 Codex 后生效。'
-                : '已读回配置，尚未切换到目标线路。可重新操作。';
-        }
+    const expected = action === 'connect' ? 'compression' : 'direct';
+    if (confirmed && currentRoute === expected) {
+        message = action === 'connect' ? '下一轮将启用上下文压缩。' : '下一轮将直连 Magpie。';
+    } else if (!message) {
+        message = confirmed ? '当前线路尚未切换到目标模式。' : '暂时无法确认切换结果。';
     }
 
     routeActionMessage = message;
@@ -372,15 +378,6 @@ refresh.addEventListener('click', () => {
     void checkConnection();
 });
 connect.addEventListener('click', () => update('connect'));
-disconnect.addEventListener('click', () => disconnectDialog.showModal());
-disconnectCancel.addEventListener('click', () => disconnectDialog.close());
-disconnectConfirm.addEventListener('click', () => {
-    if (!disconnectDialog.open || disconnect.disabled) {
-        return;
-    }
-
-    disconnectDialog.close();
-    void update('disconnect');
-});
+disconnect.addEventListener('click', () => update('disconnect'));
 
 document.addEventListener('DOMContentLoaded', () => void checkConnection(), { once: true });
