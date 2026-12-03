@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { readCodexChatIndex } from './codex-chat-index.mjs';
 import { normalizeCodexId, readCodexRouteEvidence } from './proxy-history.mjs';
 
@@ -259,6 +262,38 @@ export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGI
         },
         async sessionCheckpoint(id, signal) {
             return call('/__bili/sessions/' + encodeURIComponent(id) + '/detail', { signal }, true);
+        },
+        async checkpointSessionsDirectory(signal) {
+            const config = await call('/__bili/config', { signal });
+            if (!isObject(config) || config.parseError || typeof config.path !== 'string' || !isAbsolute(config.path)) {
+                throw new BiliError('checkpoint_unavailable');
+            }
+            const { env = process.env, home = homedir() } = directories;
+            const root = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'billion-context');
+            const file = env.BILI_CONFIG_FILE;
+            if (!isAbsolute(root) || (file && !isAbsolute(file) && !/^[\w.-]+$/.test(file))) {
+                throw new BiliError('checkpoint_unavailable');
+            }
+            const trusted = file && isAbsolute(file) ? file : join(root, file ? file + '.json' : 'billion-context.json');
+            const named = !file && relative(root, dirname(config.path)) === '' && extname(config.path) === '.json';
+            if ((!named && relative(trusted, config.path) !== '') || /^[\\/]{2}/.test(config.path)) {
+                throw new BiliError('checkpoint_unavailable');
+            }
+            let raw;
+            try {
+                raw = await readFile(config.path, { encoding: 'utf8', signal });
+            } catch (error) {
+                if (error.code === 'ENOENT' && config.raw == null) {
+                    return undefined;
+                }
+                throw error;
+            }
+            const local = parseConfig(raw.replace(/^\uFEFF/, '')).sessions?.dir;
+            const reported = config.raw == null ? undefined : parseConfig(config.raw).sessions?.dir;
+            if (local !== reported || (local != null && (typeof local !== 'string' || !local.trim()))) {
+                throw new BiliError('checkpoint_unavailable');
+            }
+            return local?.trim();
         },
         async savings() {
             const result = await call('/__bili/sessions');

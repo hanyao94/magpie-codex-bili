@@ -19,6 +19,8 @@
     "index.mjs",
     "service.mjs",
     "gateway-switch.mjs",
+    "checkpoint-entry.mjs",
+    "ledger-checkpoint.mjs",
     "route-config.mjs",
     "plugin-paths.mjs",
     "bili.mjs",

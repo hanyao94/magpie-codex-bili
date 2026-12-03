@@ -44,6 +44,8 @@ Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 
 
 一次性入口迁移可用 `route-config.mjs` 的配置写入逻辑把原字节备份到 `backups`。面板签名密钥存放在同一应用目录，持久化模式和续聊资料保存在 `gateway` 子目录。隔离验证时，网关和面板服务可共同设置 `MAGPIE_CODEX_BILI_DIR`，该路径指向保存模式和续聊资料的目录，签名密钥保存在其父目录。
 
+旧聊天需要从账本恢复时，面板以只读方式打开会话目录下的 `index.db`。它优先使用与 Bili 共享的 `BILI_SESSIONS_DIR`，其次使用当前 Bili 实例的 `sessions.dir`。面板会核对实例返回的配置与本机配置文件，该文件须位于 `$XDG_CONFIG_HOME/billion-context`（默认 `~/.config/billion-context`）或由 `BILI_CONFIG_FILE` 明确指定。均未指定会话目录时使用 `$XDG_DATA_HOME/billion-context/sessions`（默认 `~/.local/share/billion-context/sessions`）。自定义会话目录须使用本机绝对路径。配置无法核对时，面板继续使用已有的可验证导出或缓存检查点。
+
 ## Token 统计与阈值
 
 短时断线或统计请求失败时，面板保留上次读取的聊天明细和统计。读取恢复后，列表按最近经代理的请求时间重新排序。

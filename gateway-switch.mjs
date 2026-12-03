@@ -1,20 +1,24 @@
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { checkpointEntry, readCheckpointEntries } from './checkpoint-entry.mjs';
+import {
+    checkpointDigest,
+    completedAnswer,
+    ledgerDatabasePath,
+    ledgerHandoff,
+    MAX_CHECKPOINT_BYTES,
+    serializeCheckpoint,
+} from './ledger-checkpoint.mjs';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
-import { normalizeCodexId, readCodexRouteEvidence, readLineTail } from './proxy-history.mjs';
+import { normalizeCodexId, readCodexRouteEvidence } from './proxy-history.mjs';
 import { checkRouteHealth, MAGPIE_ORIGIN, RouteError } from './route-config.mjs';
 
 const STATUS = MAGPIE_ORIGIN + '/__magpie/codex-bili';
 const VERSION = 1;
-const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
-const MAX_ROLLOUT_TAIL = 32 * 1024 * 1024;
 const MAX_CHECKPOINTS = 128;
-const ENTRY = new Map([['openai', '/backend-api/codex'], ['magpie', '/v1']]);
-
-function sha256(value) {
-    return createHash('sha256').update(value).digest('hex');
-}
+const MAX_ROLLOUT_META_BYTES = 1024 * 1024;
 
 function knownMode(value) {
     return value?.version === VERSION
@@ -28,18 +32,6 @@ function compressedSession(session) {
         && (session.foldCount > 0 || session.blocks > 0);
 }
 
-function completeAssistant(record) {
-    const item = record.payload;
-    if (record.type !== 'response_item' || item?.type !== 'message' || item.role !== 'assistant'
-        || (item.status && item.status !== 'completed') || item.phase === 'commentary'
-        || !Array.isArray(item.content)
-        || item.content.some(({ type, text }) => type !== 'output_text' || typeof text !== 'string')) {
-        return '';
-    }
-
-    return item.content.map(({ text }) => text).join('\n').trim();
-}
-
 function parseRolloutRecord(line) {
     try {
         return JSON.parse(line);
@@ -48,7 +40,7 @@ function parseRolloutRecord(line) {
     }
 }
 
-async function codexRollouts(configDirectory, ids) {
+async function codexRollouts(configDirectory, ids, signal) {
     const names = new Map();
     if (ids.size === 0) {
         return names;
@@ -75,13 +67,25 @@ async function codexRollouts(configDirectory, ids) {
     let next = 0;
     const read = async () => {
         while (next < paths.length) {
+            signal.throwIfAborted();
             const path = paths[next++];
-            const meta = await rolloutMeta(path).catch(() => null);
+            const meta = await rolloutMeta(path, signal).catch(() => null);
+            signal.throwIfAborted();
             const id = normalizeCodexId(meta?.id);
             if (ids.has(id)) {
                 const files = names.get(id) ?? [];
-                files.push({ path, entry: ENTRY.get(meta.model_provider) });
+                files.push({ path, provider: meta.model_provider });
                 names.set(id, files);
+            } else if (!id) {
+                // A filename can flag an unreadable page, but cannot prove the original thread ID.
+                const hints = basename(path).match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi) ?? [];
+                for (const hint of hints.map(normalizeCodexId)) {
+                    if (ids.has(hint)) {
+                        const files = names.get(hint) ?? [];
+                        files.push({ path, unreadable: true });
+                        names.set(hint, files);
+                    }
+                }
             }
         }
     };
@@ -89,20 +93,92 @@ async function codexRollouts(configDirectory, ids) {
     return names;
 }
 
-async function rolloutMeta(path) {
+async function rolloutMeta(path, signal) {
     const file = await open(path, 'r');
     try {
         const buffer = Buffer.alloc(64 * 1024);
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-        const newline = buffer.subarray(0, bytesRead).indexOf(10);
-        const meta = newline < 0 ? null : parseRolloutRecord(buffer.toString('utf8', 0, newline));
-        return meta?.type === 'session_meta' ? meta.payload : null;
+        const parts = [];
+        let bytes = 0;
+        while (bytes < MAX_ROLLOUT_META_BYTES) {
+            signal.throwIfAborted();
+            const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, MAX_ROLLOUT_META_BYTES - bytes));
+            bytes += bytesRead;
+            const newline = buffer.subarray(0, bytesRead).indexOf(10);
+            if (newline >= 0) {
+                const last = buffer.subarray(0, newline);
+                const line = parts.length ? Buffer.concat([...parts, last]) : last;
+                const meta = parseRolloutRecord(line.toString('utf8'));
+                return meta?.type === 'session_meta' ? meta.payload : null;
+            }
+            if (!bytesRead) {
+                break;
+            }
+            parts.push(Buffer.from(buffer.subarray(0, bytesRead)));
+        }
+        throw new RouteError('checkpoint_unverified');
     } finally {
         await file.close();
     }
 }
 
-async function verifiedHandoff(detail, session, files) {
+async function nativeAnswers(id, files, signal) {
+    const answers = new Map();
+    for (const { path } of files) {
+        const file = await open(path, 'r');
+        let input;
+        try {
+            const { size } = await file.stat();
+            const end = Buffer.alloc(1);
+            if (!size || (await file.read(end, 0, 1, size - 1)).bytesRead !== 1 || end[0] !== 10) {
+                throw new RouteError('checkpoint_unverified');
+            }
+            // Read each page as it stood at open. An older duplicate can invalidate an otherwise matching tail.
+            input = file.createReadStream({ end: size - 1, signal });
+            const lines = createInterface({ input, crlfDelay: Infinity });
+            let first = true;
+            let model;
+            for await (const line of lines) {
+                signal.throwIfAborted();
+                if (first) {
+                    const meta = parseRolloutRecord(line);
+                    if (meta?.type !== 'session_meta' || normalizeCodexId(meta.payload?.id) !== id) {
+                        throw new RouteError('checkpoint_unverified');
+                    }
+                    first = false;
+                    continue;
+                }
+                const relevant = line.includes('"turn_context"')
+                    || (line.includes('"response_item"') && line.includes('"assistant"'));
+                if (!relevant) {
+                    continue;
+                }
+                const record = parseRolloutRecord(line);
+                if (!record) {
+                    throw new RouteError('checkpoint_unverified');
+                }
+                if (record?.type === 'turn_context') {
+                    model = typeof record.payload?.model === 'string' ? record.payload.model : undefined;
+                } else if (record?.type === 'response_item') {
+                    const text = completedAnswer(record.payload);
+                    if (text) {
+                        const anchor = checkpointDigest(text);
+                        const count = (answers.get(anchor)?.count ?? 0) + 1;
+                        answers.set(anchor, { text, model, count });
+                    }
+                }
+            }
+            if (first || input.bytesRead !== size) {
+                throw new RouteError('checkpoint_unverified');
+            }
+        } finally {
+            input?.destroy();
+            await file.close();
+        }
+    }
+    return answers;
+}
+
+function verifiedHandoff(detail, session, answers) {
     const handoff = detail?.handoffMd;
     if (normalizeCodexId(detail?.id) !== session.id || detail.protocol !== 'responses'
         || detail.upstreamOrigin !== MAGPIE_ORIGIN || detail.handoffTruncated !== false
@@ -117,60 +193,33 @@ async function verifiedHandoff(detail, session, files) {
     // Bili appends its completed assistant response before the block summaries.
     // Folded reference previews are projections and never establish coverage.
     const blockSection = handoff.lastIndexOf('\n## Compressed block summaries\n');
-    const conversation = handoff.slice(0, blockSection === -1 ? handoff.length : blockSection).trimEnd();
-    let anchor;
-    let anchorModel;
-    let occurrences = 0;
-    for (const { path } of files) {
-        const tail = await readLineTail(path, MAX_ROLLOUT_TAIL);
-        if (!tail?.nonempty) {
+    const conversation = handoff.slice(0, blockSection === -1 ? handoff.length : blockSection)
+        .replace(/\p{White_Space}+$/u, '');
+    let matched;
+    for (const [anchor, { text, model, count }] of answers) {
+        const suffix = '\n' + text;
+        if (!conversation.endsWith(suffix)) {
+            continue;
+        }
+        const start = conversation.length - suffix.length;
+        const previous = conversation.slice(0, start);
+        const role = [...previous.matchAll(/\n### (assistant|user|tool|developer|system)\n/g)].at(-1)?.[1];
+        if (matched || count !== 1 || !model || Buffer.byteLength(model) > 256 || role !== 'assistant'
+            || conversation.indexOf(suffix) !== start) {
             throw new RouteError('checkpoint_unverified');
         }
-        let model;
-        for (const line of tail.text.split('\n')) {
-            if (!line.includes('"turn_context"') && (!line.includes('"response_item"') || !line.includes('"assistant"'))) {
-                continue;
-            }
-            const record = parseRolloutRecord(line);
-            if (record?.type === 'turn_context' && typeof record.payload?.model === 'string') {
-                model = record.payload.model;
-            }
-            if (!record) {
-                continue;
-            }
-
-            const text = completeAssistant(record);
-            const suffix = '\n' + text;
-            if (!text || !conversation.endsWith(suffix)) {
-                continue;
-            }
-            const start = conversation.length - suffix.length;
-            const previous = conversation.slice(0, start);
-            const role = [...previous.matchAll(/\n### (assistant|user|tool|developer|system)\n/g)].at(-1)?.[1];
-            if (role !== 'assistant' || conversation.indexOf(suffix) !== start) {
-                throw new RouteError('checkpoint_unverified');
-            }
-
-            // The final text may follow reasoning and tool calls in the same assistant section.
-            anchor = sha256(text);
-            anchorModel = model;
-            occurrences += 1;
-        }
+        // The final text may follow reasoning and tool calls in the same assistant section.
+        matched = { anchor, model, handoff, requests: detail.requests };
     }
-    if (occurrences !== 1 || !anchorModel || anchorModel.length > 256) {
+    if (!matched) {
         throw new RouteError('checkpoint_unverified');
     }
-
-    return { anchor, handoff, model: anchorModel, requests: detail.requests };
+    return matched;
 }
 
-async function writeCheckpoint(directory, checkpoint) {
-    const data = JSON.stringify(checkpoint);
-    if (Buffer.byteLength(data) > MAX_CHECKPOINT_BYTES) {
-        throw new RouteError('checkpoint_over_budget');
-    }
-    const digest = sha256(data);
-    const path = join(directory, checkpoint.sessionId + '-' + digest + '.json');
+async function writeCheckpoint(directory, id, data) {
+    const digest = checkpointDigest(data);
+    const path = join(directory, id + '-' + digest + '.json');
     const staged = path + '.' + randomUUID() + '.tmp';
     try {
         const file = await open(staged, 'wx', 0o600);
@@ -188,7 +237,7 @@ async function writeCheckpoint(directory, checkpoint) {
     return digest;
 }
 
-async function cachedCheckpoint(directory, id, entry) {
+async function cachedCheckpoint(directory, id, entry, answers) {
     const names = await readdir(directory).catch((error) => {
         if (error.code === 'ENOENT') {
             return [];
@@ -208,11 +257,13 @@ async function cachedCheckpoint(directory, id, entry) {
                 continue;
             }
             const bytes = await file.readFile();
-            if (bytes.length !== size || sha256(bytes) !== digest) {
+            if (bytes.length !== size || checkpointDigest(bytes) !== digest) {
                 continue;
             }
             const saved = parseRolloutRecord(bytes.toString('utf8'));
+            const native = answers.get(saved?.anchor);
             if (saved?.version !== VERSION || saved.sessionId !== id || saved.entry !== entry
+                || native?.count !== 1 || native.model !== saved.model
                 || !Number.isSafeInteger(saved.requests) || saved.requests <= (recent?.requests ?? 0)) {
                 continue;
             }
@@ -224,7 +275,8 @@ async function cachedCheckpoint(directory, id, entry) {
     return recent?.digest;
 }
 
-async function prepareCheckpoints(bili, directories, signal) {
+export async function prepareCheckpoints(bili, directories, signal) {
+    signal.throwIfAborted();
     const { env = process.env } = directories;
     const { configDirectory, dataDirectory } = resolvePluginDirectories(directories);
     const root = env.MAGPIE_CODEX_BILI_DIR || join(dataDirectory, 'CodexBiliMagpieRoute', 'gateway');
@@ -245,41 +297,48 @@ async function prepareCheckpoints(bili, directories, signal) {
         sessions.set(id, { ...session, id });
     }
     const ids = new Set(sessions.keys());
-    const [rollouts, evidence] = await Promise.all([
-        codexRollouts(configDirectory, ids),
+    const [rollouts, evidence, entries] = await Promise.all([
+        codexRollouts(configDirectory, ids, signal),
         readCodexRouteEvidence(ids, directories),
+        readCheckpointEntries(ids, directories, signal),
     ]);
+    let ledgerPath;
     const prepared = [];
     const unverified = [];
     const checkpoints = {};
     for (const [id, session] of sessions) {
         signal.throwIfAborted();
-        const files = rollouts.get(id);
-        if (!files?.length || files.every(({ entry }) => !entry)) {
+        const files = rollouts.get(id) ?? [];
+        const entry = checkpointEntry(id, files, entries);
+        if (entry === undefined) {
             continue;
         }
         if (prepared.length + unverified.length + Object.keys(checkpoints).length >= MAX_CHECKPOINTS) {
             throw new RouteError('checkpoint_unverified');
         }
-        const entry = files[0].entry;
         // A known cross-thread association is never eligible to restore an
         // original thread. Unknown HTTP traffic must prove a local rollout.
-        if ((evidence?.has(id) && evidence.get(id) !== id) || !entry || files.some((file) => file.entry !== entry)) {
+        if ((evidence?.has(id) && evidence.get(id) !== id) || !entry || files.some((file) => file.unreadable)) {
             unverified.push(id);
             continue;
         }
 
+        let answers;
         try {
-            const detail = await bili.sessionCheckpoint(id, signal);
-            prepared.push({
-                version: VERSION,
-                sessionId: id,
-                entry,
-                ...await verifiedHandoff(detail, session, files),
-            });
+            answers = await nativeAnswers(id, files, signal);
+            let data;
+            try {
+                const detail = await bili.sessionCheckpoint(id, signal);
+                data = serializeCheckpoint(id, entry, verifiedHandoff(detail, session, answers));
+            } catch {
+                signal.throwIfAborted();
+                ledgerPath ??= await ledgerDatabasePath(bili, directories, signal);
+                data = serializeCheckpoint(id, entry, ledgerHandoff(ledgerPath, session, answers, entry));
+            }
+            prepared.push({ id, data });
         } catch {
             signal.throwIfAborted();
-            const digest = await cachedCheckpoint(directory, id, entry);
+            const digest = answers ? await cachedCheckpoint(directory, id, entry, answers) : undefined;
             if (digest) {
                 // The gateway checks this saved anchor against the next live input.
                 checkpoints[id] = digest;
@@ -292,9 +351,9 @@ async function prepareCheckpoints(bili, directories, signal) {
     if (prepared.length > 0) {
         await mkdir(directory, { recursive: true, mode: 0o700 });
     }
-    for (const checkpoint of prepared) {
+    for (const { id, data } of prepared) {
         signal.throwIfAborted();
-        checkpoints[checkpoint.sessionId] = await writeCheckpoint(directory, checkpoint);
+        checkpoints[id] = await writeCheckpoint(directory, id, data);
     }
     signal.throwIfAborted();
     return { checkpoints, unverified };
@@ -324,8 +383,11 @@ export function createGatewaySwitch({ fetcher, bili, pageSecret, ...directories 
 
     return {
         get,
-        async set(mode) {
+        async set(mode, { expectedGeneration } = {}) {
             const before = await get();
+            if (expectedGeneration !== undefined && before.generation !== expectedGeneration) {
+                throw new RouteError('gateway_generation_changed');
+            }
             if (before.mode === mode) {
                 return { changed: false, gateway: before };
             }
