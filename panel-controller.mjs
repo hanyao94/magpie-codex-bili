@@ -106,9 +106,19 @@ export function createPanelController({
             if (generation !== undefined && router && generation !== router.state.status().generation) {
                 throw new RouteError('gateway_generation_changed');
             }
-            const result = await routeConfig.rollback();
-            if (setLogin) {
+            const unregister = current && setLogin && await routeConfig.canRollback();
+            if (unregister) {
+                // An OS registration failure leaves a working fixed entry and a retryable button.
                 await setLogin(false);
+            }
+            let result;
+            try {
+                result = await routeConfig.rollback();
+            } catch (error) {
+                if (unregister && isFixed(await routeConfig.status().catch(() => []))) {
+                    await setLogin(true);
+                }
+                throw error;
             }
             return { ...result, routes: await routeConfig.status() };
         }
@@ -133,6 +143,7 @@ export function createPanelController({
             }
 
             let registered = false;
+            let attached = false;
             const attach = async () => {
                 // Verify the revision captured before service startup, even when it was already fixed.
                 if ((await routeConfig.inspect()).revision !== revision) {
@@ -142,7 +153,9 @@ export function createPanelController({
                     await setLogin(true);
                     registered = true;
                 }
-                return routeConfig.switch('adopt', { expectedRevision: revision, magpieVerified: true });
+                const result = await routeConfig.switch('adopt', { expectedRevision: revision, magpieVerified: true });
+                attached = result.changed;
+                return result;
             };
             try {
                 if (mode === 'compression') {
@@ -152,7 +165,13 @@ export function createPanelController({
                 const result = await router.state.adopt(compressed, attach);
                 return { ...result, routes: await routeConfig.status() };
             } catch (error) {
-                if (registered) {
+                // If publishing the staged mode failed, restore only the configuration this
+                // action installed. A user's edit takes precedence over rolling back its bytes.
+                if (attached && await routeConfig.canRollback()) {
+                    await routeConfig.rollback();
+                }
+                const remaining = await routeConfig.status().catch(() => []);
+                if (registered && !isFixed(remaining)) {
                     await setLogin(false);
                 }
                 throw error;

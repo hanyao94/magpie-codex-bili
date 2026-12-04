@@ -149,7 +149,8 @@ async function fixture(context, initial = original, {
         }
 
         if (url.endsWith('/__bili/health')) {
-            return Response.json({ ok: true, secret: syntheticSecret });
+            return Response.json({ ok: true, version: '0.1.218', pid: 12,
+                instanceId: '463d9d2b-1fc6-4bb6-ad8c-7670bc95f8f3', secret: syntheticSecret });
         }
         if (url.endsWith('/__bili/sessions')) {
             return Response.json({ sessions: checkpointFixture ? [checkpointFixture.session] : [] });
@@ -543,6 +544,20 @@ test('a sandboxed browser receives a narrow preflight and a fresh page credentia
     assert.equal(preflight.headers.get('access-control-allow-origin'), 'null');
     assert.equal(preflight.headers.get('access-control-allow-headers'), 'x-codex-route-token');
     assert.equal(preflight.headers.get('access-control-allow-methods'), 'POST');
+
+    const versioned = await fetch(run.origin + '/api/connect', {
+        method: 'OPTIONS',
+        headers: { ...headers, 'Access-Control-Request-Headers': 'x-codex-route-token, x-codex-route-generation' },
+    });
+    assert.equal(versioned.status, 204);
+    assert.equal(versioned.headers.get('access-control-allow-headers'), 'x-codex-route-generation,x-codex-route-token');
+    const latest = await run.api('connect', 'POST', { 'X-Codex-Route-Generation': '0' });
+    assert.equal(latest.status, 200);
+    const stale = await run.api('disconnect', 'POST', { 'X-Codex-Route-Generation': '0' });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.error, 'gateway_generation_changed');
+    assert.deepEqual(stale.data.gateway, latest.data.gateway);
+    assert.equal(run.commits.length, 1);
 
     const rejected = await fetch(run.origin + '/api/connect', {
         method: 'OPTIONS',

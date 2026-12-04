@@ -92,6 +92,11 @@ test('配置文件错误或未找到指定命名配置会给出配置提示', as
     await assert.rejects(ensureCompressionProxy({ env, home, origin, resolveCli: unused }), {
         code: 'proxy_config_unreadable',
     });
+    env.BILI_CONFIG_FILE = join(home, 'missing-explicit.json');
+    await assert.rejects(ensureCompressionProxy({ env, home, origin, resolveCli: unused }), {
+        code: 'proxy_config_unreadable',
+    });
+    env.BILI_CONFIG_FILE = 'missing';
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, 'missing.json'), '{"port": ');
     await assert.rejects(ensureCompressionProxy({ env, home, origin, resolveCli: unused }), {
@@ -142,6 +147,25 @@ test('Bun 无法运行依赖入口时报告启动失败并允许后续重试', {
     const options = { ...directories, origin, resolveCli: () => cli, pollMs: 15, timeoutMs: 2500 };
     await assert.rejects(ensureCompressionProxy(options), { code: 'proxy_start_failed' });
     await assert.rejects(ensureCompressionProxy(options), { code: 'proxy_start_failed' });
+});
+
+test('启动超时仅终止本次创建的卡死进程，重试可重新启动', { skip: !process.versions.bun }, async (context) => {
+    const { env, home } = await homeFor(context);
+    const origin = await freeOrigin();
+    const cli = join(home, 'hang.mjs');
+    env.FIXTURE_RECORD = join(home, 'pids.txt');
+    await writeFile(cli, [
+        "import { appendFileSync } from 'node:fs';",
+        "appendFileSync(process.env.FIXTURE_RECORD, process.pid + '\\n');",
+        'setTimeout(() => process.exit(), 10_000);',
+    ].join('\n'));
+    const options = { env, home, origin, resolveCli: () => cli, timeoutMs: 850, pollMs: 25 };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        await assert.rejects(ensureCompressionProxy(options), { code: 'proxy_start_failed' });
+        const pids = (await readFile(env.FIXTURE_RECORD, 'utf8')).trim().split('\n').map(Number);
+        assert.equal(pids.length, attempt);
+        assert.throws(() => process.kill(pids.at(-1), 0), { code: 'ESRCH' });
+    }
 });
 
 test('并发启用只从宿主 Bun 启动一个独立子进程并核验其身份', { skip: !process.versions.bun }, async (context) => {

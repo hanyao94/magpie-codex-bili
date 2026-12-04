@@ -21,12 +21,15 @@ async function loadJson(file, fallback) {
     }
 }
 
-async function saveJson(directory, name, value) {
+async function saveJson(directory, name, value, beforePublish) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const file = join(directory, name);
     const staged = file + '.' + randomUUID() + '.tmp';
     try {
         await writeFile(staged, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+        if (beforePublish) {
+            await beforePublish();
+        }
         await rename(staged, file);
     } finally {
         await rm(staged, { force: true });
@@ -46,7 +49,6 @@ export async function createFixedState({ directories, bili, fetcher, health = ()
     const directory = directories.env?.MAGPIE_CODEX_BILI_DIR || join(dataDirectory, 'CodexBiliMagpieRoute', 'gateway');
     const missing = Symbol();
     let state = await loadJson(join(directory, 'independent-mode.json'), missing);
-    let persisted = state !== missing;
     if (state === missing) {
         state = { version: 1, mode: 'direct', generation: 0, checkpoints: {}, unverified: [] };
         const legacyFile = join(directory, 'mode.json');
@@ -88,13 +90,14 @@ export async function createFixedState({ directories, bili, fetcher, health = ()
         };
     }
 
-    async function commit(mode, expectedGeneration) {
+    async function commit(mode, expectedGeneration, attach) {
         const before = state;
         if (expectedGeneration !== undefined && expectedGeneration !== before.generation) {
             throw new RouteError('gateway_generation_changed');
         }
         if (mode === state.mode) {
-            return { changed: false, gateway: status() };
+            const result = attach ? await attach() : undefined;
+            return { changed: result?.changed ?? false, gateway: status() };
         }
         const available = await health();
         let preparation = { checkpoints: state.checkpoints, unverified: state.unverified, historyAvailability: 'ready' };
@@ -124,35 +127,11 @@ export async function createFixedState({ directories, bili, fetcher, health = ()
         if (!validSaved(next)) {
             throw new RouteError('gateway_state_unavailable');
         }
-        await saveJson(directory, 'independent-mode.json', next);
+        // Keep routing and turn pins on the current generation until configuration and login
+        // registration both succeed. Staging the mode first also catches storage errors early.
+        await saveJson(directory, 'independent-mode.json', next, attach);
         state = next;
-        persisted = true;
         return { changed: true, gateway: status() };
-    }
-
-    async function selectAndAttach(mode, generation, migrate) {
-        const before = state;
-        const hadSavedMode = persisted;
-        const selected = await commit(mode, generation);
-        try {
-            const result = await migrate();
-            return { changed: selected.changed || result.changed, gateway: status() };
-        } catch (error) {
-            if (selected.changed && state.generation === selected.gateway.generation) {
-                if (hadSavedMode) {
-                    await saveJson(directory, 'independent-mode.json', before);
-                } else {
-                    await rm(join(directory, 'independent-mode.json'), { force: true });
-                }
-                state = before;
-                persisted = hadSavedMode;
-                if (observedGeneration === selected.gateway.generation) {
-                    observedGeneration = -1;
-                    lastActual = null;
-                }
-            }
-            throw error;
-        }
     }
 
     return {
@@ -161,10 +140,10 @@ export async function createFixedState({ directories, bili, fetcher, health = ()
             if (!previouslyCompressed || state.generation !== 0 || observed.direct || observed.compression) {
                 return migrate();
             }
-            return selectAndAttach('compression', 0, migrate);
+            return commit('compression', 0, migrate);
         },
         connect(expectedGeneration, migrate) {
-            return selectAndAttach('compression', expectedGeneration, migrate);
+            return commit('compression', expectedGeneration, migrate);
         },
         async set(mode, { expectedGeneration } = {}) {
             if (!MODES.has(mode)) {

@@ -55,23 +55,24 @@ async function statIfPresent(file) {
 }
 
 // The packaged CLI accepts an absolute/relative file or a named profile under its XDG config directory.
-async function readBiliConfig(env, home) {
-    const directory = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'billion-context');
+export async function resolveBiliConfigFile(env, home, cwd = process.cwd()) {
+    const directory = resolve(cwd, env.XDG_CONFIG_HOME || join(home, '.config'), 'billion-context');
     const reference = env.BILI_CONFIG_FILE;
-    let file = join(directory, 'billion-context.json');
-    let named = false;
-    if (reference) {
-        const bare = !reference.includes('/') && !reference.includes('\\');
-        named = bare && !(await statIfPresent(reference))?.isFile();
-        if (named) {
-            file = join(directory, reference + '.json');
-        } else {
-            file = resolve(reference);
-        }
+    if (!reference) {
+        return join(directory, 'billion-context.json');
     }
+    const local = resolve(cwd, reference);
+    const bare = !reference.includes('/') && !reference.includes('\\');
+    if (bare && !(await statIfPresent(local))?.isFile()) {
+        return join(directory, reference + '.json');
+    }
+    return local;
+}
 
+async function readBiliConfig(env, home) {
+    const file = await resolveBiliConfigFile(env, home);
     const info = await statIfPresent(file);
-    if (!info && !named) {
+    if (!info && !env.BILI_CONFIG_FILE) {
         return {};
     }
     if (!info?.isFile() || info.size > 1024 * 1024) {
@@ -112,12 +113,15 @@ export async function checkBiliAddress(origin, { env = process.env, home = homed
     }
 }
 
-export async function startBundledProxy(url, { env = process.env, resolveCli = resolveBiliCli } = {}) {
+export async function startBundledProxy(url, { env = process.env, resolveCli = resolveBiliCli, canStart } = {}) {
     let cli;
     try {
         cli = await resolveCli();
     } catch {
         throw new RouteError('proxy_dependency_missing');
+    }
+    if (canStart && !(await canStart())) {
+        throw new RouteError('proxy_start_failed');
     }
     // This is a shared user proxy, independent of the launcher's watchdog and upgrade handoff.
     const environment = { ...env, BILI_STRICT_PORT: '1', BILI_ADVISORY_CHECK: '0', ACP_AUTO_RESTART_ON_UPDATE: '0' };

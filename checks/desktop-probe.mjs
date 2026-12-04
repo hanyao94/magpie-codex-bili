@@ -239,7 +239,8 @@ async function fakeFetch(address, options) {
     }
 
     if (url === 'http://127.0.0.1:8787/__bili/health') {
-        return Response.json({ ok: biliHealthy });
+        return Response.json({ ok: biliHealthy, version: '0.1.218', pid: 25,
+            instanceId: 'ba7f9ec5-d70b-441d-ad80-e1b97df28b10' });
     }
 
     if (url === 'http://127.0.0.1:3425/') {

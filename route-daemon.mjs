@@ -11,12 +11,15 @@ import { setRouteLogin } from './route-login.mjs';
 import { startRouteService } from './service.mjs';
 import { checkRouteHealth, createRouteConfig } from './route-config.mjs';
 
+const RECOVERY_BACKOFF = [1_000, 3_000, 10_000, 30_000];
+
 export async function startIndependentDaemon({
     port = DESKTOP_PORT, routePort = 3489, env = process.env, home = homedir(), platform = process.platform,
     fetcher = globalThis.fetch, magpieOrigin, biliOrigin, health = () => checkRouteHealth(fetcher),
     bili = createBiliClient(fetcher, biliOrigin, { env, home, platform }), pageSecret,
     nativeDirectory = fileURLToPath(new URL('./ui/.runtime/', import.meta.url)), optionsFile,
     options = {}, startNative, osRecovery = false, prepareProxy, setLogin, onClose,
+    recoveryIntervalMs = 15_000, recoveryBackoffMs = RECOVERY_BACKOFF,
 } = {}) {
     const { dataDirectory } = resolvePluginDirectories({ env, home, platform });
     const key = pageSecret ?? await loadDesktopPageSecret(dataDirectory, env);
@@ -24,35 +27,62 @@ export async function startIndependentDaemon({
     let native;
     let server;
     let retry;
+    let proxyTimer;
     let retirement;
+    let retiring = false;
     let closed = false;
     let pendingOptions = options;
     let preparing;
 
-    const startProxy = prepareProxy ?? (osRecovery ? async () => {
+    const startProxy = prepareProxy ?? (osRecovery ? async (options) => {
         const { ensureCompressionProxy } = await import('./recovery-registration.mjs');
-        return ensureCompressionProxy({ env, home, platform });
+        return ensureCompressionProxy({ env, home, platform, origin: biliOrigin, ...options });
     } : undefined);
     const login = setLogin ?? (osRecovery ? (enabled) => setRouteLogin(enabled, { env, home, platform }) : undefined);
 
-    function ensureProxy() {
+    function ensureProxy(options) {
         if (!preparing) {
-            preparing = Promise.resolve().then(startProxy).finally(() => {
+            preparing = Promise.resolve().then(() => startProxy(options)).finally(() => {
                 preparing = undefined;
             });
         }
         return preparing;
     }
 
-    async function resumeCompression(next) {
-        if (!startProxy || next.state.status().mode !== 'compression') {
+    function keepCompression(next) {
+        if (!startProxy) {
             return;
         }
         const config = createRouteConfig({ env, home, platform, fetcher, fixedPrefix: next.prefix });
-        const routes = await config.status();
-        if (!closed && next.state.status().mode === 'compression' && routes.every(({ mode }) => mode === 'fixed')) {
-            await ensureProxy();
+        const current = () => !closed && !retiring && router === next && next.state.status().mode === 'compression';
+        async function canStart() {
+            if (!current()) {
+                return false;
+            }
+            const routes = await config.status();
+            return current() && routes.length > 0 && routes.every(({ mode }) => mode === 'fixed');
         }
+        let failures = 0;
+        async function check() {
+            let nextDelay = recoveryIntervalMs;
+            try {
+                if (await canStart()) {
+                    await ensureProxy({ canStart });
+                }
+                failures = 0;
+            } catch {
+                nextDelay = recoveryBackoffMs[Math.min(failures, recoveryBackoffMs.length - 1)] ?? recoveryIntervalMs;
+                if (failures === 0) {
+                    console.error('[codex-bili-magpie-route] Saved compression service unavailable. Retrying.');
+                }
+                failures++;
+            }
+            if (!closed && !retiring && router === next) {
+                proxyTimer = setTimeout(check, nextDelay);
+                proxyTimer.unref();
+            }
+        }
+        void check();
     }
 
     async function close() {
@@ -61,6 +91,7 @@ export async function startIndependentDaemon({
         }
         closed = true;
         clearTimeout(retry);
+        clearTimeout(proxyTimer);
         clearTimeout(retirement);
         await native?.close();
         await router?.close();
@@ -71,6 +102,8 @@ export async function startIndependentDaemon({
     }
 
     function retireWhenIdle() {
+        retiring = true;
+        clearTimeout(proxyTimer);
         clearTimeout(retirement);
         if (router?.busy()) {
             retirement = setTimeout(retireWhenIdle, 500);
@@ -91,9 +124,7 @@ export async function startIndependentDaemon({
                 return;
             }
             router = next;
-            void resumeCompression(next).catch(() => {
-                console.error('[codex-bili-magpie-route] Saved compression service could not be resumed');
-            });
+            keepCompression(next);
         } catch (error) {
             if (routePort === 0) {
                 throw error;

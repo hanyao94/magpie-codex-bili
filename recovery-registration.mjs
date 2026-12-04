@@ -1,18 +1,14 @@
 import { get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { checkBiliAddress, DESKTOP_PORT, installProxyRecovery, startBundledProxy } from './proxy-recovery.mjs';
-import { BILI_ORIGIN, RouteError } from './route-config.mjs';
+import { BILI_ORIGIN, isBiliReady, RouteError } from './route-config.mjs';
 
 const RECOVERY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
-const BILI_VERSION = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
-const INSTANCE_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const pendingStarts = new Map();
 const ownedChildren = new Map();
 
 function proxyHealth(status, data) {
-    if (status === 200 && data?.ok === true && typeof data.version === 'string' && BILI_VERSION.test(data.version)
-        && typeof data.instanceId === 'string' && INSTANCE_ID.test(data.instanceId)
-        && Number.isSafeInteger(data.pid) && data.pid > 0) {
+    if (status === 200 && isBiliReady(data)) {
         return { state: 'ready', pid: data.pid };
     }
     if (status === 503 && data?.ok === false) {
@@ -106,6 +102,14 @@ async function ensureAt(url, options) {
             await delay(Math.min(pollMs, remaining));
         }
     } while (Date.now() < deadline);
+    // A listener's reported PID is never a handle we own. Reap just this attempt's still-running child.
+    if (launched && ownedChildren.get(url.origin) === launched && launched.exitCode === null
+        && launched.signalCode === null) {
+        const terminated = new Promise((resolve) => launched.once('exit', resolve));
+        if (launched.kill('SIGKILL')) {
+            await Promise.race([terminated, delay(1500, undefined, { ref: false })]);
+        }
+    }
     throw new RouteError('proxy_start_failed');
 }
 

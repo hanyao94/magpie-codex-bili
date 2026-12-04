@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
+import { publishRouteFile } from './route-file-publish.mjs';
 import {
     analyzeRouteDocument, BILI_ORIGIN, editRouteDocument, FIXED_PREFIX, MAGPIE_ORIGIN, RouteError,
 } from './route-document.mjs';
@@ -23,6 +25,13 @@ async function missingAsNull(operation) {
     }
 }
 
+export function isBiliReady(data) {
+    return data?.ok === true && typeof data.version === 'string'
+        && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(data.version)
+        && typeof data.instanceId === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(data.instanceId)
+        && Number.isSafeInteger(data.pid) && data.pid > 0;
+}
+
 export async function checkRouteHealth(fetcher, timeout = 2000) {
     async function probe(url, isHealthy) {
         try {
@@ -33,7 +42,7 @@ export async function checkRouteHealth(fetcher, timeout = 2000) {
         }
     }
     const [billionContext, magpie, fullPath] = await Promise.all([
-        probe(BILI_ORIGIN + '/__bili/health', (value) => value?.ok === true),
+        probe(BILI_ORIGIN + '/__bili/health', isBiliReady),
         probe(MAGPIE_ORIGIN + '/', (value) => value?.name === 'magpie'),
         probe(BILI_ORIGIN + '/bili/' + MAGPIE_ORIGIN + '/', (value) => value?.name === 'magpie'),
     ]);
@@ -70,13 +79,47 @@ async function writeReceipt(file, bytes) {
     }
 }
 
-export function createRouteConfig({ env, platform, home, fetcher = globalThis.fetch, fixedPrefix = FIXED_PREFIX }) {
+async function canonicalDirectory(directory) {
+    const resolved = await missingAsNull(realpath(directory));
+    if (resolved !== null) {
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    }
+    const name = basename(directory);
+    const parent = dirname(directory);
+    if (parent === directory) {
+        throw new RouteError('route_write_failed');
+    }
+    return join(await canonicalDirectory(parent), process.platform === 'win32' ? name.toLowerCase() : name);
+}
+
+export function createRouteConfig({ env, platform, home = homedir(), fetcher = globalThis.fetch,
+    fixedPrefix = FIXED_PREFIX, publish = publishRouteFile }) {
     const { configDirectory, dataDirectory } = resolvePluginDirectories({ env, platform, home });
-    const configFile = join(configDirectory, 'config.toml');
+    const configFile = resolve(configDirectory, 'config.toml');
     const profileFile = join(configDirectory, 'magpie.config.toml');
     const backupDir = join(dataDirectory, 'CodexBiliMagpieRoute', 'backups');
-    const receiptFile = join(backupDir, 'fixed-entry.json');
     let cached;
+
+    async function receiptPath() {
+        const directory = await canonicalDirectory(dirname(configFile));
+        return join(backupDir, 'fixed-entry-' + digest(join(directory, 'config.toml')) + '.json');
+    }
+
+    async function loadReceipt() {
+        const scoped = await missingAsNull(readFile(await receiptPath()));
+        if (scoped !== null) {
+            return checkedReceipt(scoped);
+        }
+        // 0.1.25 did not record a target path. Its unscoped record is only
+        // admissible in the official default Codex home.
+        if (await canonicalDirectory(dirname(configFile)) === await canonicalDirectory(resolve(home, '.codex'))) {
+            const legacy = checkedReceipt(await missingAsNull(readFile(join(backupDir, 'fixed-entry.json'))));
+            if (legacy.existed === undefined) {
+                return legacy;
+            }
+        }
+        throw new RouteError('migration_backup_missing');
+    }
 
     async function assertGlobalScope() {
         if (await missingAsNull(lstat(profileFile))) {
@@ -108,12 +151,13 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
             'model_providers.magpie.requires_openai_auth');
     }
 
-    async function readCurrent() {
+    async function readCurrent(allowLinked = false) {
         const info = await missingAsNull(lstat(configFile));
         if (!info) {
             return null;
         }
-        if (!info.isFile()) {
+        const linkedFile = allowLinked && info.isSymbolicLink() && (await missingAsNull(stat(configFile)))?.isFile();
+        if (!info.isFile() && !linkedFile) {
             throw new RouteError('route_conflict', 'route_unsupported_layout', 'config.toml');
         }
         return readFile(configFile);
@@ -121,21 +165,25 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
 
     async function inspectDocument() {
         await assertGlobalScope();
-        const bytes = await readCurrent();
+        const bytes = await readCurrent(true);
         const revision = bytes === null ? null : digest(bytes);
         if (!cached || cached.revision !== revision) {
             const before = analyzeRouteDocument(bytes, fixedPrefix);
             cached = { ...before, revision, fixedBytes: editRouteDocument(before, 'fixed', fixedPrefix) };
         }
         await verifyProviderAuth(cached);
+        if (cached.routes.some(({ mode }) => mode !== 'fixed') && (await missingAsNull(lstat(configFile)))?.isSymbolicLink()) {
+            throw new RouteError('route_conflict', 'route_unsupported_layout', 'config.toml');
+        }
         return cached;
     }
 
     async function withEdit(work) {
-        if (editsInProgress.has(configFile)) {
+        const key = await receiptPath();
+        if (editsInProgress.has(key)) {
             throw new RouteError('switch_in_progress');
         }
-        editsInProgress.add(configFile);
+        editsInProgress.add(key);
         try {
             return await work();
         } catch (error) {
@@ -144,67 +192,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
             }
             throw new RouteError('route_write_failed');
         } finally {
-            editsInProgress.delete(configFile);
-        }
-    }
-
-    async function replaceChecked(before, after) {
-        const suffix = '.bili-magpie-' + randomUUID();
-        const stage = configFile + suffix + '.tmp';
-        const displaced = configFile + suffix + '.previous';
-        let moved = false;
-        let committed = false;
-        let restoreRequired = false;
-
-        try {
-            const same = (bytes) => before === null ? bytes === null : bytes?.equals(before);
-            if (!same(await readCurrent())) {
-                throw new RouteError('route_conflict');
-            }
-            if (after !== null) {
-                await mkdir(configDirectory, { recursive: true, mode: 0o700 });
-                const mode = before === null ? 0o600 : (await lstat(configFile)).mode & 0o777;
-                await writeFile(stage, after, { flag: 'wx', mode });
-            }
-            if (before !== null) {
-                // Claim the exact version being replaced. An editor can still publish a new file
-                // at the original path. The exclusive link below will preserve that new file.
-                await rename(configFile, displaced);
-                moved = true;
-                const info = await lstat(displaced);
-                if (!info.isFile() || !(await readFile(displaced)).equals(before)) {
-                    restoreRequired = true;
-                    throw new RouteError('route_conflict');
-                }
-            }
-            if (after !== null) {
-                await link(stage, configFile);
-            }
-            committed = true;
-            const result = await readCurrent();
-            if (after === null ? result !== null : !result?.equals(after)) {
-                throw new RouteError('route_conflict');
-            }
-        } catch (error) {
-            if (error.code === 'ENOENT' || error.code === 'EEXIST') {
-                throw new RouteError('route_conflict');
-            }
-            throw error;
-        } finally {
-            if (moved && !committed) {
-                try {
-                    await link(displaced, configFile);
-                    restoreRequired = false;
-                } catch (error) {
-                    if (error.code !== 'EEXIST') {
-                        restoreRequired = true;
-                    }
-                }
-            }
-            if (moved && !restoreRequired) {
-                await rm(displaced, { force: true });
-            }
-            await rm(stage, { force: true });
+            editsInProgress.delete(key);
         }
     }
 
@@ -232,6 +220,9 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
         if (before.routes.every(({ mode }) => mode === target)) {
             return { changed: false };
         }
+        // A fixed symlink can participate in mode switches that need no file write.
+        // The first operation that would change its bytes must stop before backup or publication.
+        await readCurrent();
         if (action === 'on') {
             const { billionContext, fullPath } = await checkRouteHealth(fetcher);
             if (!billionContext || !fullPath) {
@@ -247,6 +238,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
         const backupName = before.bytes === null ? null : 'config-before-' + action + '-' + id + '.toml';
         const receipt = { existed: before.bytes !== null, file: backupName, before: before.revision, after: digest(next) };
         await mkdir(backupDir, { recursive: true, mode: 0o700 });
+        const receiptFile = await receiptPath();
         const oldReceipt = action === 'adopt' ? await missingAsNull(readFile(receiptFile)) : null;
         let receiptPublished = false;
         let backupWritten = false;
@@ -261,7 +253,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
             }
             await assertGlobalScope();
             await verifyProviderAuth(before);
-            await replaceChecked(before.bytes, next);
+            await publish(configFile, before.bytes, next);
         } catch (error) {
             const current = await readCurrent().catch(() => undefined);
             if (current !== undefined && !current?.equals(next)) {
@@ -278,7 +270,11 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
         }
         // Reparse the published bytes, including additions and active provider selection.
         const confirmed = await inspectDocument();
-        if (confirmed.revision !== receipt.after || confirmed.routes.some(({ mode }) => mode !== target)) {
+        // An unrelated preference can be saved immediately after publication. The
+        // installed routes must still match; rollback retains the exact written hash.
+        if (confirmed.document.model_provider !== before.document.model_provider
+            || confirmed.routes.some(({ mode }) => mode !== target)
+            || before.routes.some(({ section }) => !confirmed.routes.some((route) => route.section === section))) {
             throw new RouteError('route_conflict');
         }
         return { changed: true };
@@ -294,7 +290,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
         },
         async canRollback() {
             try {
-                const receipt = checkedReceipt(await readFile(receiptFile));
+                const receipt = await loadReceipt();
                 const [current] = await Promise.all([readCurrent(), previousBytes(receipt)]);
                 return current !== null && digest(current) === receipt.after;
             } catch {
@@ -303,7 +299,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
         },
         async rollback() {
             return withEdit(async () => {
-                const receipt = checkedReceipt(await missingAsNull(readFile(receiptFile)));
+                const receipt = await loadReceipt();
                 const before = await previousBytes(receipt);
                 const current = await readCurrent();
                 if (current === null ? before === null : before?.equals(current)) {
@@ -312,7 +308,7 @@ export function createRouteConfig({ env, platform, home, fetcher = globalThis.fe
                 if (current === null || digest(current) !== receipt.after) {
                     throw new RouteError('route_conflict');
                 }
-                await replaceChecked(current, before);
+                await publish(configFile, current, before);
                 return { changed: true };
             });
         },

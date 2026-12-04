@@ -38,6 +38,34 @@ test('login registration scopes the environment and macOS uses an upgrade-aware 
     await assert.rejects(readFile(file), { code: 'ENOENT' });
 });
 
+test('login preserves the selected relative config or XDG profile if the working directory changes', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'codex-router-profile-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const cwd = join(root, 'registration');
+    const directory = join(root, 'xdg', 'billion-context');
+    await mkdir(join(cwd, 'settings'), { recursive: true });
+    await mkdir(directory, { recursive: true });
+    const bare = join(cwd, 'local');
+    const selected = join(cwd, 'settings', 'bili.json');
+    const profile = join(directory, 'profile.json');
+    for (const file of [bare, selected, profile]) {
+        await writeFile(file, '{}');
+    }
+    for (const [reference, expected] of [['local', bare], ['settings/bili.json', selected], ['profile', profile]]) {
+        const env = {
+            CODEX_HOME: root, LOCALAPPDATA: root, XDG_CONFIG_HOME: join(root, 'xdg'), BILI_CONFIG_FILE: reference,
+        };
+        let file;
+        await setRouteLogin(true, { platform: 'win32', env, cwd, home: root, invoke: async (_shell, args) => {
+            file = args[args.indexOf('-EnvironmentFile') + 1];
+        } });
+        assert.equal(JSON.parse(await readFile(file, 'utf8')).BILI_CONFIG_FILE, expected);
+        await setRouteLogin(true, { platform: 'darwin', home: root, env, cwd });
+        const plist = await readFile(join(root, 'Library', 'LaunchAgents', 'org.magpie.codex-bili-route.plist'), 'utf8');
+        assert.ok(plist.includes('<key>BILI_CONFIG_FILE</key><string>' + expected + '</string>'));
+    }
+});
+
 test('the real Windows scheduler starts and upgrades a uniquely named current-user test task', {
     skip: process.platform !== 'win32' || process.env.MAGPIE_VERIFY_TEMP_TASK !== '1',
     timeout: 160_000,
@@ -76,7 +104,12 @@ test('the real Windows scheduler starts and upgrades a uniquely named current-us
         await execute('Remove');
         await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     });
-    const env = { CODEX_HOME: root, MAGPIE_CODEX_BILI_DIR: join(root, 'gateway') };
+    const env = { CODEX_HOME: root, MAGPIE_CODEX_BILI_DIR: join(root, 'gateway'),
+        XDG_CONFIG_HOME: join(root, 'xdg'), BILI_CONFIG_FILE: 'legacy-profile' };
+    const biliDirectory = join(env.XDG_CONFIG_HOME, 'billion-context');
+    await mkdir(biliDirectory, { recursive: true });
+    const profile = join(biliDirectory, 'legacy-profile.json');
+    await writeFile(profile, '{}');
     await writeFile(environmentFile, JSON.stringify(env));
     await writeFile(join(root, 'config.toml'), 'openai_base_url="http://127.0.0.1:3425/backend-api/codex"\n'
         + '[model_providers.magpie]\nbase_url="http://127.0.0.1:3425/v1"\n');
@@ -89,7 +122,8 @@ test('the real Windows scheduler starts and upgrades a uniquely named current-us
         "pageSecret:Buffer.alloc(32,95),nativeDirectory:join(root,'ui'),optionsFile:null,",
         "fetcher:async()=>new Response(null,{status:404}),health:async()=>({magpie:true,billionContext:false,fullPath:false}),",
         "bili:{threshold:async()=>({}),savings:async()=>({})}});",
-        "await writeFile(join(root,'ready.json'),JSON.stringify({panel:d.server.address().port,data:d.router.port}));",
+        "await writeFile(join(root,'ready.json'),JSON.stringify({panel:d.server.address().port,data:d.router.port,",
+        "config:process.env.BILI_CONFIG_FILE}));",
     ];
     await writeFile(entry, probe.join('\n'));
     async function readReady() {
@@ -104,6 +138,7 @@ test('the real Windows scheduler starts and upgrades a uniquely named current-us
     }
     await execute('Start');
     current = await readReady();
+    assert.equal(current.config, profile);
     const first = await identifyOwner(current.panel, key);
     assert.equal(first?.version, '0.1.26');
     const firstInfo = await info();

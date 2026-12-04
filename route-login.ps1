@@ -39,7 +39,16 @@ if ($Mode -eq 'Run') {
     foreach ($key in $allowed) {
         $property = $saved.PSObject.Properties[$key]
         if ($property) {
-            [Environment]::SetEnvironmentVariable($key, $property.Value, 'Process')
+            $value = $property.Value
+            # New registrations store absolute paths. A legacy bare profile still belongs in Bili's config directory.
+            if ($key -eq 'BILI_CONFIG_FILE' -and $value -and $value -notmatch '[\\/]') {
+                $configHome = $env:XDG_CONFIG_HOME
+                if (!$configHome) {
+                    $configHome = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.config'
+                }
+                $value = Join-Path (Join-Path $configHome 'billion-context') ($value + '.json')
+            }
+            [Environment]::SetEnvironmentVariable($key, $value, 'Process')
         }
     }
     $executable = Get-RouteRuntime $Runtime

@@ -10,7 +10,8 @@ import { userPanelPort } from './index.mjs';
 import { createFixedState } from './fixed-state.mjs';
 import { restoreHistory } from './fixed-history.mjs';
 import { startIndependentDaemon } from './route-daemon.mjs';
-import { createRouteConfig } from './route-config.mjs';
+import { checkRouteHealth, createRouteConfig, RouteError } from './route-config.mjs';
+import { createPanelController } from './panel-controller.mjs';
 
 const session = '10000000-0000-4000-8000-000000000001';
 const answer = (text) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
@@ -96,6 +97,64 @@ async function fixture(t, initial = original) {
     return { owner, calls, config, root, env, opts, accept, magpie, bili,
         offline() { healthy = false; }, cancelled: () => cancelled };
 }
+
+test('a turn during failed first-use validation stays on the committed generation', async (t) => {
+    const { owner } = await fixture(t);
+    const state = owner.router.state;
+    const identity = { session, turn: 'during-first-use' };
+    const input = { input: [user('first turn')] };
+    await assert.rejects(state.connect(0, async () => {
+        assert.equal(state.status().mode, 'direct');
+        const pending = await state.pick(identity, entry, input, session);
+        assert.equal(pending.mode, 'direct');
+        assert.equal(pending.generation, 0);
+        throw new RouteError('route_conflict');
+    }), { code: 'route_conflict' });
+    assert.equal(state.status().generation, 0);
+    const continuation = await state.pick(identity, entry, input, session);
+    assert.equal(continuation.mode, 'direct');
+    assert.equal(continuation.generation, 0);
+});
+
+test('rollback can be retried after the operating system rejects unregistering the login job', async (t) => {
+    const { opts, config, owner } = await fixture(t);
+    let refuseRemoval = true;
+    const controller = createPanelController({
+        ...opts, fixedRouter: owner.router, fixedPrefix: owner.router.prefix,
+        setLogin: async (enabled) => {
+            if (!enabled && refuseRemoval) {
+                throw new RouteError('route_login_unavailable');
+            }
+        },
+    });
+    await controller.request('/api/adopt', 'POST');
+    const adopted = await readFile(config);
+    await assert.rejects(controller.request('/api/rollback', 'POST'), { code: 'route_login_unavailable' });
+    assert.equal((await controller.request('/api/status')).migration.canRollback, true);
+    assert.deepEqual(await readFile(config), adopted);
+    refuseRemoval = false;
+    await controller.request('/api/rollback', 'POST');
+    assert.deepEqual(await readFile(config), original);
+});
+
+test('a foreign health response leaves first-use diagnostics accessible', async (t) => {
+    const { opts, owner, config } = await fixture(t);
+    const health = () => checkRouteHealth(async (url) => {
+        if (url === direct + '/') {
+            return Response.json({ name: 'magpie' });
+        }
+        return Response.json({ ok: true });
+    });
+    const controller = createPanelController({
+        ...opts, fixedRouter: owner.router, fixedPrefix: owner.router.prefix, health,
+        prepareProxy: async () => { throw new RouteError('proxy_port_occupied'); },
+    });
+    const snapshot = await controller.request('/api/status');
+    assert.deepEqual(snapshot.health, { billionContext: false, fullPath: false, magpie: true });
+    assert.equal(snapshot.migration.canEnable, true);
+    await assert.rejects(controller.request('/api/connect', 'POST'), { code: 'proxy_port_occupied' });
+    assert.deepEqual(await readFile(config), original);
+});
 
 function socketClient(address) {
     const ws = new WebSocket(address.replace('http:', 'ws:'), { headers: { 'session-id': session,

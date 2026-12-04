@@ -46,7 +46,7 @@ Magpie 在原生沙盒中打开随包提供的静态页面。即使 3488 服务�
 | Windows | `%LOCALAPPDATA%\CodexBiliMagpieRoute`，未设置时使用 `%USERPROFILE%\AppData\Local\CodexBiliMagpieRoute` |
 | macOS | `~/Library/Application Support/CodexBiliMagpieRoute` |
 
-接入已有文件时，插件将原始字节保存到 `backups`，并在 `backups/fixed-entry.json` 记录是否原本存在、写入前后的 SHA-256 和备份文件名。首次创建文件时只登记原本不存在和新文件的摘要。重复启用同一配置会复用已有备份。面板签名密钥存放在同一应用目录。持久化模式、按轮选择和续聊检查点保存在 `gateway` 子目录。隔离验证时可设置 `MAGPIE_CODEX_BILI_DIR` 指向单独的状态目录，此时签名密钥保存在其父目录。
+接入已有文件时，插件将原始字节保存到 `backups`，并在 `backups/fixed-entry-<配置路径摘要>.json` 记录是否原本存在、写入前后的 SHA-256 和备份文件名。每个 Codex 配置目录使用各自的回退记录。默认目录也可读取 0.1.25 的旧回执。首次创建文件时只登记原本不存在和新文件的摘要。重复启用同一配置会复用已有备份。面板签名密钥存放在同一应用目录。持久化模式、按轮选择和续聊检查点保存在 `gateway` 子目录。隔离验证时可设置 `MAGPIE_CODEX_BILI_DIR` 指向单独的状态目录，此时签名密钥保存在其父目录。
 
 旧聊天需要从账本恢复时，面板以只读方式打开会话目录下的 `index.db`。它优先使用与 Bili 共享的 `BILI_SESSIONS_DIR`，其次使用当前 Bili 实例的 `sessions.dir`。面板会核对实例返回的配置与本机配置文件，该文件须位于 `$XDG_CONFIG_HOME/billion-context`（默认 `~/.config/billion-context`）或由 `BILI_CONFIG_FILE` 明确指定。均未指定会话目录时使用 `$XDG_DATA_HOME/billion-context/sessions`（默认 `~/.local/share/billion-context/sessions`）。自定义会话目录须使用本机绝对路径。配置无法核对时，面板继续使用已有的可验证导出或缓存检查点。
 
@@ -80,6 +80,8 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner 
 ```
 
 移除压缩代理前，先切到直连并发送一条消息，在面板核对实际转发。
+
+Magpie 更新模型目录时也可能写入 Codex 的 `[desktop].enabled-reasoning-efforts`。如果「恢复接入前的地址」因配置已变化而不再显示，请打开接入时的备份，按上表核对并恢复当时使用的线路地址，保留后来新增的桌面和账号设置，再重新打开 Codex。
 
 ## 隔离验证
 

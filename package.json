@@ -36,6 +36,7 @@
     "ledger-checkpoint.mjs",
     "route-config.mjs",
     "route-document.mjs",
+    "route-file-publish.mjs",
     "plugin-paths.mjs",
     "bili.mjs",
     "proxy-recovery.mjs",

@@ -77,7 +77,8 @@ let canStartProxy = false;
 let needsReload = false;
 let stale = false;
 let migration;
-let routeGeneration;
+let migrationGeneration;
+let gatewayGeneration;
 let metricsRead;
 let metricsRevision;
 let lastServiceInstance = panelInstance;
@@ -220,15 +221,16 @@ async function checkConnection() {
 }
 
 async function requestLocal(path, method = 'GET', body) {
+    const generation = path === '/api/disconnect' ? gatewayGeneration : (migrationGeneration ?? gatewayGeneration);
     if (nativePage) {
-        return nativePage.call(path, method, body, routeGeneration);
+        return nativePage.call(path, method, body, generation);
     }
     let response;
     let data;
     try {
         const headers = { 'X-Codex-Route-Token': token };
-        if (method === 'POST' && path !== '/api/threshold/change' && Number.isSafeInteger(routeGeneration)) {
-            headers['X-Codex-Route-Generation'] = String(routeGeneration);
+        if (method === 'POST' && path !== '/api/threshold/change' && Number.isSafeInteger(generation)) {
+            headers['X-Codex-Route-Generation'] = String(generation);
         }
         response = await fetch(path, {
             method,
@@ -314,7 +316,8 @@ function firstUseGuidance(missing = []) {
 
 function showStatus({ routes, health, error, gateway, gatewayError, migration: nextMigration }) {
     migration = nextMigration;
-    routeGeneration = migration?.generation ?? gateway?.generation;
+    migrationGeneration = migration?.generation;
+    gatewayGeneration = gateway?.generation;
     const fixed = migration?.state === 'fixed' || (routes?.length > 0 && routes.every(({ mode }) => mode === 'fixed'));
     const originalGateway = routes?.length === 2 && routes.every(({ mode }) => mode === 'direct') && gateway?.source !== 'plugin';
     haveRoutes = (fixed || originalGateway) && (gateway?.mode === 'compression' || gateway?.mode === 'direct');

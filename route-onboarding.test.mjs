@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createPanelController } from './panel-controller.mjs';
 import { createFixedState } from './fixed-state.mjs';
 import { createRouteConfig, FIXED_PREFIX, MAGPIE_ORIGIN } from './route-config.mjs';
+import { publishRouteFile } from './route-file-publish.mjs';
 
 const login = '/backend-api/codex';
 const fixedLogin = FIXED_PREFIX + login;
 const localLogin = MAGPIE_ORIGIN + login;
 const provider = 'model_providers.magpie';
 const offlineFetch = async () => new Response(null, { status: 404 });
+
+async function runIsolated(check, ...args) {
+    const source = 'await (' + check.toString() + ')(...process.argv.slice(1));';
+    const child = Bun.spawn([process.execPath, '-e', source, ...args], { stdout: 'pipe', stderr: 'pipe' });
+    const [exitCode, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    return { exitCode, error };
+}
 
 async function fixture(t, original) {
     const home = await mkdtemp(join(tmpdir(), 'bili-first-install-'));
@@ -73,7 +82,9 @@ test('one click from an absent home writes only a login route, shares concurrent
     assert.equal(f.control.starts, 1);
     assert.deepEqual(f.control.logins, [true]);
     assert.deepEqual(Bun.TOML.parse(await readFile(f.configFile, 'utf8')), { openai_base_url: fixedLogin });
-    const receipt = JSON.parse(await readFile(join(f.backups, 'fixed-entry.json')));
+    const [receiptName] = await readdir(f.backups);
+    assert.match(receiptName, /^fixed-entry-[0-9a-f]{64}\.json$/);
+    const receipt = JSON.parse(await readFile(join(f.backups, receiptName)));
     assert.equal(receipt.existed, false);
     assert.equal(receipt.before, null);
     assert.equal(receipt.file, null);
@@ -86,7 +97,7 @@ test('one click from an absent home writes only a login route, shares concurrent
     assert.equal(f.control.checks, 1);
     assert.equal((await f.click(1)).changed, false);
     assert.equal(f.control.starts, 1);
-    assert.deepEqual(await readdir(f.backups), ['fixed-entry.json']);
+    assert.deepEqual(await readdir(f.backups), [receiptName]);
     await f.direct();
     assert.equal((await f.undo()).changed, true);
     assert.equal((await f.undo()).changed, false);
@@ -291,4 +302,208 @@ test('explicit login selection and credential store determine when native Magpie
         const value = await readFile(existing.configFile, 'utf8');
         assert.ok(value.endsWith(initial.replace(MAGPIE_ORIGIN + '/v1', FIXED_PREFIX + '/v1')));
     }
+});
+
+test('different Codex homes sharing a data directory keep independent absent-file and empty-file receipts', async (t) => {
+    const f = await fixture(t);
+    const alternate = join(f.home, 'alternate-codex');
+    await mkdir(alternate);
+    const alternateFile = join(alternate, 'config.toml');
+    await writeFile(alternateFile, '');
+    const config = createRouteConfig({
+        ...f.directories, env: { ...f.directories.env, CODEX_HOME: alternate }, fetcher: offlineFetch,
+    });
+
+    await f.config.switch('adopt');
+    await config.switch('adopt');
+    assert.deepEqual(await readFile(f.configFile), await readFile(alternateFile));
+    assert.equal((await readdir(f.backups)).filter((file) => /^fixed-entry-/.test(file)).length, 2);
+    assert.equal(await f.config.canRollback(), true);
+    assert.equal(await config.canRollback(), true);
+    await config.rollback();
+    assert.equal((await readFile(alternateFile)).length, 0);
+    assert.equal(await f.config.canRollback(), true);
+    await f.config.rollback();
+    await assert.rejects(lstat(f.configFile), { code: 'ENOENT' });
+    assert.equal((await readFile(alternateFile)).length, 0);
+});
+
+test('only the canonical default Codex home can use an unscoped official 0.1.25 receipt', async (t) => {
+    const original = Buffer.from('openai_base_url="' + localLogin + '"\n');
+    const installed = Buffer.from('openai_base_url="' + fixedLogin + '"\n');
+    const f = await fixture(t, installed);
+    const backupFile = 'config-before-adopt-previous.toml';
+    const hash = (value) => createHash('sha256').update(value).digest('hex');
+    await mkdir(f.backups, { recursive: true });
+    await writeFile(join(f.backups, backupFile), original);
+    await writeFile(join(f.backups, 'fixed-entry.json'), JSON.stringify({
+        file: backupFile, before: hash(original), after: hash(installed),
+    }));
+
+    const alternate = join(f.home, 'alternate');
+    await mkdir(alternate);
+    await writeFile(join(alternate, 'config.toml'), installed);
+    const other = createRouteConfig({ ...f.directories, env: { ...f.directories.env, CODEX_HOME: alternate } });
+    assert.equal(await other.canRollback(), false);
+    await assert.rejects(other.rollback(), { code: 'migration_backup_missing' });
+
+    const alias = join(f.home, 'default-alias');
+    await symlink(f.configDir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const aliased = createRouteConfig({ ...f.directories, env: { ...f.directories.env, CODEX_HOME: alias } });
+    assert.equal(await aliased.canRollback(), true);
+    assert.equal(await f.config.canRollback(), true);
+    await aliased.rollback();
+    assert.deepEqual(await readFile(f.configFile), original);
+    assert.deepEqual(await readFile(join(alternate, 'config.toml')), installed);
+});
+
+test('fixed symlinked Codex configuration supports read and idempotent connect, and rejects writes', async (t) => {
+    const f = await fixture(t);
+    await mkdir(f.configDir);
+    const realConfig = join(f.home, 'managed-config.toml');
+    const fixed = 'openai_base_url = "' + fixedLogin + '"\n';
+    await writeFile(realConfig, fixed);
+    try {
+        await symlink(realConfig, f.configFile, 'file');
+    } catch (error) {
+        if (process.platform === 'win32' && error.code === 'EPERM') {
+            t.skip('Creating a file symlink requires Windows Developer Mode or the symlink privilege');
+            return;
+        }
+        throw error;
+    }
+    assert.equal((await f.read()).migration.state, 'fixed');
+    await f.click(0);
+    assert.equal((await f.config.switch('adopt')).changed, false);
+    assert.equal(await readFile(realConfig, 'utf8'), fixed);
+    await assert.rejects(f.config.switch('off'), { code: 'route_conflict' });
+    assert.equal(await readlink(f.configFile), realConfig);
+    await assert.rejects(readdir(f.backups), { code: 'ENOENT' });
+    await writeFile(realConfig, 'model = "managed"\n');
+    assert.equal((await f.read()).migration.reason, 'route_unsupported_layout');
+    assert.equal(await readFile(realConfig, 'utf8'), 'model = "managed"\n');
+});
+
+test('a preference saved immediately after publication succeeds while exact rollback and route validation stay strict', async (t) => {
+    const f = await fixture(t, 'model = "before"\n');
+    let afterPublication = (data) => data + '# editor preference\n';
+    const config = createRouteConfig({ ...f.directories, publish: async (path, previous, data) => {
+        await publishRouteFile(path, previous, data);
+        await writeFile(path, afterPublication(data.toString()));
+    } });
+    assert.equal((await config.switch('adopt')).changed, true);
+    assert.equal((await config.status())[0].mode, 'fixed');
+    assert.equal(await config.canRollback(), false);
+    await assert.rejects(config.rollback(), { code: 'route_conflict' });
+    assert.ok((await readFile(f.configFile, 'utf8')).endsWith('# editor preference\n'));
+
+    await writeFile(f.configFile, 'model = "second"\n');
+    afterPublication = (data) => data.replace(fixedLogin, localLogin);
+    await assert.rejects(config.switch('adopt'), { code: 'route_conflict' });
+    assert.equal((await config.status())[0].mode, 'direct');
+    assert.equal(await config.canRollback(), false);
+});
+
+test('publishing works on filesystems without hard links, for existing, absent and empty files', async (t) => {
+    const f = await fixture(t, 'model = "keep"\n');
+    // Keep the filesystem mock local to a separate Bun process; no other test
+    // or service in the suite inherits the ENOTSUP fixture.
+    const result = await runIsolated(async (path, module) => {
+        const { mock } = await import('bun:test');
+        const fs = { ...await import('node:fs/promises') };
+        mock.module('node:fs/promises', () => ({
+            ...fs,
+            async link() {
+                throw Object.assign(new Error('Hard links are unsupported'), { code: 'ENOTSUP' });
+            },
+        }));
+        const { publishRouteFile } = await import(module);
+        const original = await fs.readFile(path);
+        const fixed = Buffer.from('openai_base_url = "http://127.0.0.1:3489/magpie/backend-api/codex"\n');
+        await publishRouteFile(path, original, fixed);
+        if (!(await fs.readFile(path)).equals(fixed)) {
+            throw new Error('Existing canonical file was not replaced');
+        }
+        await publishRouteFile(path, fixed, null);
+        await publishRouteFile(path, null, Buffer.alloc(0));
+        await publishRouteFile(path, Buffer.alloc(0), original);
+    }, f.configFile, new URL('./route-file-publish.mjs', import.meta.url).href);
+    assert.equal(result.exitCode, 0, result.error);
+    assert.equal(await readFile(f.configFile, 'utf8'), 'model = "keep"\n');
+});
+
+test('terminating the writer immediately after exchanging files leaves the complete new canonical config', async (t) => {
+    const f = await fixture(t, 'model = "old"\n');
+    const result = await runIsolated(async (path, module) => {
+        const { mock } = await import('bun:test');
+        const fs = { ...await import('node:fs/promises') };
+        mock.module('node:fs/promises', () => ({
+            ...fs,
+            async lstat(file) {
+                if (file !== path && file.includes('.bili-magpie-')) {
+                    process.exit(23);
+                }
+                return fs.lstat(file);
+            },
+        }));
+        const { publishRouteFile } = await import(module);
+        await publishRouteFile(path, await fs.readFile(path), Buffer.from('model = "new"\n'));
+    }, f.configFile, new URL('./route-file-publish.mjs', import.meta.url).href);
+    assert.equal(result.exitCode, 23, result.error);
+    assert.equal(await readFile(f.configFile, 'utf8'), 'model = "new"\n');
+});
+
+test('an editor replacing the file between staging and the atomic exchange wins without losing its contents', async (t) => {
+    const f = await fixture(t, 'model = "before"\n');
+    const result = await runIsolated(async (path, module) => {
+        const assert = (await import('node:assert/strict')).default;
+        const { mock } = await import('bun:test');
+        const fs = { ...await import('node:fs/promises') };
+        mock.module('node:fs/promises', () => ({
+            ...fs,
+            async writeFile(file, value, options) {
+                await fs.writeFile(file, value, options);
+                if (file !== path && file.endsWith('.tmp')) {
+                    await fs.writeFile(path + '.editor', 'model = "editor"\n');
+                    await fs.rename(path + '.editor', path);
+                }
+            },
+        }));
+        const { publishRouteFile } = await import(module);
+        await assert.rejects(publishRouteFile(path, await fs.readFile(path), Buffer.from('# staged\n')), {
+            code: 'route_conflict',
+        });
+    }, f.configFile, new URL('./route-file-publish.mjs', import.meta.url).href);
+    assert.equal(result.exitCode, 0, result.error);
+    assert.equal(await readFile(f.configFile, 'utf8'), 'model = "editor"\n');
+});
+
+test('read-only fixed link metadata is accepted on hosts without permission to create symbolic links', async (t) => {
+    const fixed = 'openai_base_url = "' + fixedLogin + '"\n';
+    const f = await fixture(t, fixed);
+    const result = await runIsolated(async (path, home, module) => {
+        const assert = (await import('node:assert/strict')).default;
+        const { dirname } = await import('node:path');
+        const { mock } = await import('bun:test');
+        const fs = { ...await import('node:fs/promises') };
+        mock.module('node:fs/promises', () => ({
+            ...fs,
+            async lstat(file) {
+                const info = await fs.lstat(file);
+                if (file === path) {
+                    return { isFile: () => false, isSymbolicLink: () => true };
+                }
+                return info;
+            },
+        }));
+        const { createRouteConfig } = await import(module);
+        const config = createRouteConfig({ home, env: { CODEX_HOME: dirname(path), LOCALAPPDATA: home } });
+        assert.equal((await config.status())[0].mode, 'fixed');
+        assert.equal((await config.switch('adopt')).changed, false);
+        await assert.rejects(config.switch('off'), { code: 'route_conflict' });
+        await fs.writeFile(path, 'model = "external edit"\n');
+        await assert.rejects(config.inspect(), { code: 'route_conflict', field: 'config.toml' });
+    }, f.configFile, f.home, new URL('./route-config.mjs', import.meta.url).href);
+    assert.equal(result.exitCode, 0, result.error);
+    assert.equal(await readFile(f.configFile, 'utf8'), 'model = "external edit"\n');
 });
