@@ -40,9 +40,9 @@ final class MagpieDesktopUITests: XCTestCase {
     }
 
     private func capture(_ app: XCUIApplication, _ stage: String, _ run: DesktopRun) throws {
-        try app.screenshot().pngRepresentation.write(to: run.evidence.appendingPathComponent(stage + ".png"))
         try app.debugDescription.write(to: run.evidence.appendingPathComponent(stage + ".txt"), atomically: true,
             encoding: .utf8)
+        try XCUIScreen.main.screenshot().pngRepresentation.write(to: run.evidence.appendingPathComponent(stage + ".png"))
         try Data(observation.utf8).write(to: run.channel.appendingPathComponent(stage + ".done"), options: .atomic)
     }
 
@@ -63,13 +63,17 @@ final class MagpieDesktopUITests: XCTestCase {
         app.launchArguments = ["app"]
         app.launchEnvironment = run.environment
         app.launch()
-        addTeardownBlock {
-            if self.testRun?.hasSucceeded != true && app.state != .notRunning {
-                try? self.capture(app, "native-failure", run)
+        app.activate()
+        var finished = false
+        defer {
+            if !finished && app.state != .notRunning {
+                try? capture(app, "native-failure", run)
             }
             app.terminate()
         }
 
+        try waitFor("official Magpie window") { app.windows.firstMatch.exists }
+        try capture(app, "00-official-window", run)
         let menu = button("Codex 上下文压缩", in: app)
         try waitFor("official Magpie plugin sidebar button") {
             for title in ["Close", "关闭", "關閉"] {
@@ -80,12 +84,15 @@ final class MagpieDesktopUITests: XCTestCase {
                     break
                 }
             }
-            return menu.exists && menu.isHittable
+            return menu.exists && menu.isEnabled
         }
+        // WebKit can expose the sidebar button before it is scrolled into view.
+        // XCTest scrolls when clicking. Waiting for isHittable first prevents that action.
+        try capture(app, "00-official-menu", run)
         menu.click()
         let enable = button("启用上下文压缩", in: app)
         try text("可启用上下文压缩", in: app)
-        try waitFor("enabled compression control") { enable.exists && enable.isEnabled && enable.isHittable }
+        try waitFor("enabled compression control") { enable.exists && enable.isEnabled }
         try capture(app, "01-before-enable", run)
 
         try synchronize("enable", run)
@@ -100,7 +107,7 @@ final class MagpieDesktopUITests: XCTestCase {
 
         try synchronize("direct", run)
         let direct = button("切到 Magpie 直连", in: app)
-        try waitFor("direct route control") { direct.exists && direct.isEnabled && direct.isHittable }
+        try waitFor("direct route control") { direct.exists && direct.isEnabled }
         direct.click()
         try text("已切到 Magpie 直连", in: app)
         try capture(app, "native-direct-selected", run)
@@ -108,5 +115,6 @@ final class MagpieDesktopUITests: XCTestCase {
         try synchronize("completed", run)
         try text("已收到直连 Magpie 的模型请求", in: app)
         try capture(app, "04-direct-request-forwarded", run)
+        finished = true
     }
 }
