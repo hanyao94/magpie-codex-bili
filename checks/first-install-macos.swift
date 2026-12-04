@@ -105,19 +105,27 @@ final class MagpieDesktopUITests: XCTestCase {
         try waitFor("official Magpie window") { app.windows.firstMatch.exists }
         try await capture(app, "00-official-window", run)
         let menu = button("Codex 上下文压缩", in: app)
+        let sidebarNames = ["Show sidebar", "显示侧边栏", "顯示側邊欄"]
+        let sidebar = app.checkBoxes.matching(NSPredicate(format: "label IN %@ OR title IN %@",
+            sidebarNames, sidebarNames)).firstMatch
+        var openedSidebar = false
         try waitFor("official Magpie plugin sidebar button") {
             for title in ["Close", "关闭", "關閉"] {
                 let close = app.webViews.buttons.matching(NSPredicate(
                     format: "label == %@ OR title == %@ OR identifier == %@", title, title, title)).firstMatch
                 if close.exists && close.isHittable {
                     close.click()
-                    break
+                    return false
                 }
             }
-            return menu.exists && menu.isEnabled
+            if !openedSidebar && sidebar.exists && sidebar.isHittable {
+                // At the stock narrow window size, the horizontal bar clips later plugins.
+                sidebar.click()
+                openedSidebar = true
+                return false
+            }
+            return menu.exists && menu.isEnabled && menu.isHittable
         }
-        // WebKit can expose the sidebar button before it is scrolled into view.
-        // XCTest scrolls when clicking. Waiting for isHittable first prevents that action.
         try await capture(app, "00-official-menu", run)
         menu.click()
         let enable = button("启用上下文压缩", in: app)
