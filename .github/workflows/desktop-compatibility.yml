@@ -64,8 +64,6 @@ jobs:
           FROZEN_ARCHIVE: ${{ needs.distribution.outputs.filename }}
           FROZEN_SHA512: ${{ needs.distribution.outputs.sha512 }}
         run: |
-          bun test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $distribution = Join-Path $env:RUNNER_TEMP 'plugin-distribution'
           $archive = Join-Path $distribution $env:FROZEN_ARCHIVE
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $env:FROZEN_SHA512) {
@@ -77,6 +75,12 @@ jobs:
           if (!(Test-Path (Join-Path $packageDirectory 'package.json') -PathType Leaf)) {
               throw 'The plugin archive did not contain its manifest.'
           }
+          $dependencyTest = Join-Path $env:RUNNER_TEMP 'recovery-test-runtime'
+          npm install --prefix $dependencyTest --no-audit --no-fund --ignore-scripts --package-lock=false $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MAGPIE_TEST_BILI_PACKAGE = Join-Path $dependencyTest 'node_modules/billion-context/package.json'
+          bun test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "MAGPIE_PROBE_PACKAGE_DIR=$packageDirectory" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Exercise the native WKWebView
         if: runner.os == 'macOS'

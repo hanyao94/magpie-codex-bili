@@ -74,7 +74,7 @@ function checkStockHostEdits(beforeBytes, afterBytes) {
     const before = beforeBytes.toString('utf8');
     const newline = before.includes('\r\n') ? '\r\n' : '\n';
     // Official 0.1.5538 codexEnableEfforts adds the local fixture model's "none"
-    // effort. Its markCodex hook also removes this host-owned note on a fixed URL.
+    // effort. Its TOML writer also removes this host-owned note on a fixed URL.
     const note = "# magpie: for Codex threads started on magpie; unused while model_provider doesn't name magpie";
     const desktop = ['[desktop]', 'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "persistent", "none"]', ''].join(newline);
     const withoutNote = before.replace(newline + note + newline, newline);
