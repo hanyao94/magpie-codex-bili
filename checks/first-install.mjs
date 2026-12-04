@@ -69,6 +69,18 @@ function requireFixedEntry(document) {
     }
 }
 
+function changedPaths(before, after, parent = '') {
+    if (JSON.stringify(before) === JSON.stringify(after)) {
+        return [];
+    }
+    const table = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+    if (!table(before) || !table(after)) {
+        return [parent];
+    }
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+        .flatMap((key) => changedPaths(before[key], after[key], parent ? parent + '.' + key : key));
+}
+
 const work = await mkdtemp(join(RUNNER_TEMP, 'magpie-first-install-'));
 const evidence = join(RUNNER_TEMP, 'first-install-evidence');
 const codexHome = join(work, 'codex');
@@ -336,13 +348,27 @@ try {
     // window from both real process launches, and keep checking the routing keys across all stages.
     const beforeSwitch = await snapshot(config);
     const afterFirstTurn = await parsedConfig();
+    const beforeSwitchBytes = await readFile(config);
     requireFixedEntry(afterFirstTurn);
     await record('codex-settings-after-first-turn', { config: beforeSwitch,
         changedKeys: Object.keys({ ...parsed, ...afterFirstTurn })
             .filter((key) => JSON.stringify(parsed[key]) !== JSON.stringify(afterFirstTurn[key])) });
     await frame.getByRole('button', { name: '切到 Magpie 直连', exact: true }).click();
     await frame.locator('#route-state[data-state="direct"]').waitFor({ timeout: 60_000 });
-    assert.deepEqual(await snapshot(config), beforeSwitch, 'Direct switch rewrote the fixed Codex configuration');
+    const afterSwitch = await snapshot(config);
+    if (JSON.stringify(afterSwitch) !== JSON.stringify(beforeSwitch)) {
+        const afterSwitchBytes = await readFile(config);
+        await writeFile(join(evidence, 'direct-before-config.toml'), beforeSwitchBytes);
+        await writeFile(join(evidence, 'direct-after-config.toml'), afterSwitchBytes);
+        const afterDocument = await parsedConfig();
+        const entries = (doc) => ({
+            openai: doc.openai_base_url ?? null, magpie: doc.model_providers?.magpie?.base_url ?? null,
+        });
+        await record('direct-config-write-diagnostic', { before: beforeSwitch, after: afterSwitch,
+            changedPaths: changedPaths(afterFirstTurn, afterDocument), routesBefore: entries(afterFirstTurn),
+            routesAfter: entries(afterDocument) });
+    }
+    assert.deepEqual(afterSwitch, beforeSwitch, 'Direct switch rewrote the fixed Codex configuration');
     if (login) {
         await session.close();
         session = startCodex(tools, localNetwork, work, login);
