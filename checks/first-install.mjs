@@ -8,7 +8,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { codexSession, fixtureKey, modelFixture, nativeCodex, packageRegistry, providerId, syntheticChatgptLogin,
+import { codexSession, desktopTestChannel, fixtureKey, modelFixture, nativeCodex, packageRegistry, providerId, syntheticChatgptLogin,
     until, upstreamModel }
     from './first-install-fixture.mjs';
 
@@ -195,12 +195,12 @@ let hostDiagnostics = '';
 const nativeProject = process.env.FIRST_INSTALL_XCTEST;
 let xcodeResult;
 let nativeObservation;
+let desktopChannel;
 
 async function startDesktopTest(environment) {
     assert.equal(process.platform, 'darwin');
     const bundle = dirname(dirname(dirname(exe)));
-    const channel = join(work, 'ui-test-channel');
-    await mkdir(channel);
+    desktopChannel = await desktopTestChannel(evidence);
     const launchEnvironment = {};
     for (const name of ['CODEX_HOME', 'MAGPIE_BUN', 'MAGPIE_CODEX_BILI_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
         'XDG_STATE_HOME', 'BILI_SESSIONS_DIR', 'BILI_ADVISORY_CHECK', 'ACP_AUTO_RESTART_ON_UPDATE', 'PATH',
@@ -209,7 +209,7 @@ async function startDesktopTest(environment) {
     }
     const fileURL = (path) => pathToFileURL(path).href;
     await writeFile(join(nativeProject, 'desktop-run.json'), JSON.stringify({
-        bundle: fileURL(bundle), channel: fileURL(channel), evidence: fileURL(evidence), environment: launchEnvironment,
+        bundle: fileURL(bundle), channel: desktopChannel.url, environment: launchEnvironment,
     }));
     const log = createWriteStream(join(evidence, 'native-xcodebuild.log'));
     host = spawn('xcrun', ['xcodebuild', 'test', '-project', join(nativeProject, 'OfficialDesktop.xcodeproj'),
@@ -232,21 +232,18 @@ async function startDesktopTest(environment) {
 }
 
 async function nativeStage(stage, command) {
-    const channel = join(work, 'ui-test-channel');
     if (command) {
-        await writeFile(join(channel, command + '.go'), '');
+        desktopChannel.commands.add(command);
     }
-    const content = await Promise.race([
-        until('official desktop UI ' + stage, () => maybeRead(join(channel, stage + '.done')), 180_000),
-        xcodeResult.then(async (code) => {
-            const last = await maybeRead(join(channel, stage + '.done'));
-            if (code !== 0 || last === null) {
+    nativeObservation = await Promise.race([
+        until('official desktop UI ' + stage, () => desktopChannel.observations.get(stage), 180_000),
+        xcodeResult.then((code) => {
+            if (code !== 0 || !desktopChannel.observations.has(stage)) {
                 throw new Error('Native XCUITest exited ' + code + ' while waiting for ' + stage + '. See native-xcodebuild.log');
             }
-            return last;
+            return desktopChannel.observations.get(stage);
         }),
     ]);
-    nativeObservation = content.toString('utf8');
 }
 
 async function screenshot(name) {
@@ -505,6 +502,7 @@ try {
     await session?.close();
     await browser?.close().catch(() => {});
     host?.kill();
+    await desktopChannel?.close();
     await upstream?.close();
     await registry?.close();
     await login?.close();

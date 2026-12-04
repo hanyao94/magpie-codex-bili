@@ -4,7 +4,6 @@ import XCTest
 private struct DesktopRun: Decodable {
     let bundle: URL
     let channel: URL
-    let evidence: URL
     let environment: [String: String]
 }
 
@@ -39,21 +38,47 @@ final class MagpieDesktopUITests: XCTestCase {
             .first(where: { $0.contains(phrase) }) ?? phrase
     }
 
-    private func capture(_ app: XCUIApplication, _ stage: String, _ run: DesktopRun) throws {
-        try app.debugDescription.write(to: run.evidence.appendingPathComponent(stage + ".txt"), atomically: true,
-            encoding: .utf8)
-        try XCUIScreen.main.screenshot().pngRepresentation.write(to: run.evidence.appendingPathComponent(stage + ".png"))
-        try Data(observation.utf8).write(to: run.channel.appendingPathComponent(stage + ".done"), options: .atomic)
-    }
-
-    private func synchronize(_ phase: String, _ run: DesktopRun) throws {
-        let file = run.channel.appendingPathComponent(phase + ".go")
-        try waitFor("Codex verifier " + phase, seconds: 150) {
-            FileManager.default.fileExists(atPath: file.path)
+    @MainActor
+    private func capture(_ app: XCUIApplication, _ stage: String, _ run: DesktopRun) async throws {
+        let screenshot = XCUIScreen.main.screenshot()
+        let tree = app.debugDescription
+        XCTContext.runActivity(named: stage) { activity in
+            let image = XCTAttachment(screenshot: screenshot)
+            image.name = stage
+            image.lifetime = .keepAlways
+            activity.add(image)
+        }
+        let destination = run.channel.appendingPathComponent("observation").appendingPathComponent(stage)
+        var request = URLRequest(url: destination, timeoutInterval: 12)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["tree": tree, "observation": observation,
+            "screenshot": screenshot.pngRepresentation.base64EncodedString()])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 204 else {
+            throw fail("The fixture could not record desktop stage " + stage)
         }
     }
 
-    func testClickCompressionAndDirect() throws {
+    private func synchronize(_ phase: String, _ run: DesktopRun) async throws {
+        let command = run.channel.appendingPathComponent("command").appendingPathComponent(phase)
+        let deadline = Date().addingTimeInterval(150)
+        while Date() < deadline {
+            let (_, response) = try await URLSession.shared.data(from: command)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 200 {
+                return
+            }
+            guard status == 202 else {
+                throw fail("The fixture could not read desktop command " + phase)
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        throw fail("Timed out waiting for Codex verifier " + phase)
+    }
+
+    @MainActor
+    func testClickCompressionAndDirect() async throws {
         continueAfterFailure = false
         guard let settings = Bundle(for: Self.self).url(forResource: "desktop-run", withExtension: "json") else {
             throw fail("Missing desktop-run.json in the XCTest bundle")
@@ -64,16 +89,21 @@ final class MagpieDesktopUITests: XCTestCase {
         app.launchEnvironment = run.environment
         app.launch()
         app.activate()
-        var finished = false
-        defer {
-            if !finished && app.state != .notRunning {
-                try? capture(app, "native-failure", run)
+        defer { app.terminate() }
+        do {
+            try await exercise(app, run)
+        } catch {
+            if app.state != .notRunning {
+                try? await capture(app, "native-failure", run)
             }
-            app.terminate()
+            throw error
         }
+    }
 
+    @MainActor
+    private func exercise(_ app: XCUIApplication, _ run: DesktopRun) async throws {
         try waitFor("official Magpie window") { app.windows.firstMatch.exists }
-        try capture(app, "00-official-window", run)
+        try await capture(app, "00-official-window", run)
         let menu = button("Codex 上下文压缩", in: app)
         try waitFor("official Magpie plugin sidebar button") {
             for title in ["Close", "关闭", "關閉"] {
@@ -88,33 +118,32 @@ final class MagpieDesktopUITests: XCTestCase {
         }
         // WebKit can expose the sidebar button before it is scrolled into view.
         // XCTest scrolls when clicking. Waiting for isHittable first prevents that action.
-        try capture(app, "00-official-menu", run)
+        try await capture(app, "00-official-menu", run)
         menu.click()
         let enable = button("启用上下文压缩", in: app)
         try text("可启用上下文压缩", in: app)
         try waitFor("enabled compression control") { enable.exists && enable.isEnabled }
-        try capture(app, "01-before-enable", run)
+        try await capture(app, "01-before-enable", run)
 
-        try synchronize("enable", run)
+        try await synchronize("enable", run)
         enable.click()
         try text("上下文压缩已启用", in: app)
         try text("正在等待第一个模型请求", in: app)
-        try capture(app, "02-enabled-awaiting-request", run)
+        try await capture(app, "02-enabled-awaiting-request", run)
 
-        try synchronize("compression", run)
+        try await synchronize("compression", run)
         try text("已收到经过上下文压缩服务转发的模型请求", in: app)
-        try capture(app, "03-compressed-request-forwarded", run)
+        try await capture(app, "03-compressed-request-forwarded", run)
 
-        try synchronize("direct", run)
+        try await synchronize("direct", run)
         let direct = button("切到 Magpie 直连", in: app)
         try waitFor("direct route control") { direct.exists && direct.isEnabled }
         direct.click()
         try text("已切到 Magpie 直连", in: app)
-        try capture(app, "native-direct-selected", run)
+        try await capture(app, "native-direct-selected", run)
 
-        try synchronize("completed", run)
+        try await synchronize("completed", run)
         try text("已收到直连 Magpie 的模型请求", in: app)
-        try capture(app, "04-direct-request-forwarded", run)
-        finished = true
+        try await capture(app, "04-direct-request-forwarded", run)
     }
 }

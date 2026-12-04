@@ -95,6 +95,51 @@ function json(response, value) {
     response.end(JSON.stringify(value));
 }
 
+export async function desktopTestChannel(evidence) {
+    const token = randomBytes(24).toString('hex');
+    const stages = new Set(['00-official-window', '00-official-menu', '01-before-enable',
+        '02-enabled-awaiting-request', '03-compressed-request-forwarded', 'native-direct-selected',
+        '04-direct-request-forwarded', 'native-failure']);
+    const commands = new Set();
+    const observations = new Map();
+    const server = await listen(async (request, response) => {
+        const [, key, kind, name, ...extra] = request.url.split('/');
+        if (key !== token || extra.length) {
+            response.writeHead(404).end();
+            return;
+        }
+        if (kind === 'command' && request.method === 'GET') {
+            response.writeHead(commands.has(name) ? 200 : 202, { 'Cache-Control': 'no-store' }).end();
+            return;
+        }
+        if (kind !== 'observation' || request.method !== 'POST' || !stages.has(name)) {
+            response.writeHead(404).end();
+            return;
+        }
+
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of request) {
+            bytes += chunk.length;
+            if (bytes > 16 * 1024 * 1024) {
+                response.writeHead(413).end();
+                return;
+            }
+            chunks.push(chunk);
+        }
+        const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const screenshot = Buffer.from(result.screenshot, 'base64');
+        assert.ok(screenshot.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')));
+        assert.equal(typeof result.observation, 'string');
+        assert.equal(typeof result.tree, 'string');
+        await writeFile(join(evidence, name + '.png'), screenshot);
+        await writeFile(join(evidence, name + '.txt'), result.tree);
+        observations.set(name, result.observation);
+        response.writeHead(204).end();
+    });
+    return { ...server, url: server.origin + '/' + token + '/', commands, observations };
+}
+
 export async function packageRegistry(archive, manifest) {
     const tarball = await readFile(archive);
     const integrity = 'sha512-' + createHash('sha512').update(tarball).digest('base64');
