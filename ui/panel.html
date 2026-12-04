@@ -7,10 +7,11 @@
     <meta name="codex-route-panel-version" content="__ROUTE_PANEL_VERSION__">
     <meta name="codex-route-panel-instance" content="__ROUTE_PANEL_INSTANCE__">
     <title>Codex 上下文压缩</title>
-    <link rel="stylesheet" href="/style.css?v=20">
-    <script defer src="/launch-url.js?v=1"></script>
-    <script defer src="/app.js?v=18"></script>
-    <script defer src="/metrics.js?v=20"></script>
+    <link rel="stylesheet" href="style.css">
+    <script defer data-native-only src="_magpie/bridge.js"></script>
+    <script defer data-native-only src="native-page.js"></script>
+    <script defer src="app.js"></script>
+    <script defer src="metrics.js"></script>
 </head>
 <body>
     <main>
@@ -106,7 +107,7 @@
                 <li class="chat-row">
                     <div class="chat-heading">
                         <h3 class="chat-title"></h3>
-                        <p class="chat-request">最近经代理的请求 <time></time></p>
+                        <p class="chat-request"><span class="chat-time-label">最近经代理的请求</span> <time></time></p>
                     </div>
                     <dl class="health session-stats">
                         <div>
@@ -150,10 +151,12 @@
                 </div>
             </dl>
             <div class="actions">
+                <button id="adopt" type="button" class="button primary" hidden disabled>接入固定入口</button>
                 <button id="connect" type="button" class="button primary" disabled>启用上下文压缩</button>
                 <button id="disconnect" type="button" class="button secondary" disabled>切到 Magpie 直连</button>
             </div>
-            <p class="hint">切换从下一轮生效。正在输出或调用工具的轮次会沿用已选线路。</p>
+            <p class="hint" id="route-guidance">切换从下一轮生效。正在输出或调用工具的轮次会沿用已选线路。</p>
+            <p class="hint" id="route-observed" hidden></p>
             <p id="feedback" class="hint" role="status"></p>
             <details>
                 <summary>查看线路地址</summary>
@@ -167,6 +170,7 @@
                         <dd id="provider-route">—</dd>
                     </div>
                 </dl>
+                <button id="rollback" type="button" class="button secondary" hidden disabled>恢复接入前的地址</button>
             </details>
         </section>
         <section class="panel" aria-labelledby="threshold-label">

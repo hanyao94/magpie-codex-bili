@@ -36,6 +36,7 @@ const metrics = (() => {
     };
     const ledgerNotes = {
         included: '计入汇总',
+        indexed_ledger: '本机聊天与代理账本 ID 一致。账本归属尚待核实，未计入汇总。',
         unverified_same_id: '同 ID 代理账本原值，归属待核实，未计入汇总。',
         incomplete_ledger: '已观察到代理请求。账本尚不完整，暂未计入汇总。',
     };
@@ -149,6 +150,8 @@ const metrics = (() => {
         }
         title.title = chat.id;
 
+        row.querySelector('.chat-time-label').textContent = chat.summaryStatus === 'indexed_ledger'
+            ? '同 ID 账本最近请求' : '最近经代理的请求';
         const requestTime = row.querySelector('.chat-request time');
         if (Number.isFinite(chat.lastSeen)) {
             requestTime.dateTime = new Date(chat.lastSeen).toISOString();
@@ -279,7 +282,7 @@ const metrics = (() => {
         showBar('bar-coverage', measuredCount, stats.desktopCount);
         byId('stats-coverage').textContent =
             `${number.format(stats.desktopCount)} 个聊天经过代理，${number.format(measuredCount)} 个计入汇总`;
-        const coverage = ['按转发日志中的原始聊天 ID 去重。'];
+        const coverage = ['按原始聊天 ID 去重，汇总仅包含已核实的账本。'];
         if (stats.unlistedDesktopCount > 0) {
             coverage.push(`有 ${number.format(stats.unlistedDesktopCount)} 个聊天未匹配本机索引，未计入。`);
         }

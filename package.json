@@ -1,6 +1,6 @@
 {
   "name": "codex-bili-magpie-route",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "license": "MIT",
   "repository": "github:hanyao94/magpie-codex-bili",
   "description": "在 Windows 和 macOS Magpie 中管理 Codex 的 billion-context 路由",
@@ -18,6 +18,19 @@
   "files": [
     "index.mjs",
     "service.mjs",
+    "ui/native-page.js",
+    "native-panel.mjs",
+    "recovery-registration.mjs",
+    "route-login.ps1",
+    "route-login.sh",
+    "route-login.mjs",
+    "route-daemon.mjs",
+    "daemon-owner.mjs",
+    "fixed-router.mjs",
+    "fixed-state.mjs",
+    "fixed-history.mjs",
+    "panel-controller.mjs",
+    "panel-key.mjs",
     "gateway-switch.mjs",
     "checkpoint-entry.mjs",
     "ledger-checkpoint.mjs",
@@ -31,7 +44,7 @@
     "page/index.html",
     "page/boot.js",
     "page/launch-url.js",
-    "ui/index.html",
+    "ui/panel.html",
     "ui/app.js",
     "ui/metrics.js",
     "ui/style.css"
@@ -48,7 +61,7 @@
   "magpie": {
     "page": {
       "title": "Codex 上下文压缩",
-      "file": "page/index.html",
+      "file": "ui/panel.html",
       "service": {
         "port": 3488,
         "option": "port"

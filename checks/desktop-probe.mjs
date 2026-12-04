@@ -1,27 +1,28 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { appendFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
-import { promisify } from 'node:util';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 const packageDirectory = process.env.MAGPIE_PROBE_PACKAGE_DIR || repository;
 const observer = fileURLToPath(new URL('./observe-panel.js', import.meta.url));
+const mockBridge = fileURLToPath(new URL('./bridge-fixture.js', import.meta.url));
 const isMac = process.platform === 'darwin';
 const windowOrigin = isMac ? 'wails://localhost' : 'http://wails.localhost';
-const windowPath = '/_magpie/plugin/0123456789abcdef0123456789abcdef/';
-const launch = windowOrigin + windowPath + 'index.html' + (isMac ? '' : '?_o=http%3A%2F%2Fwails.localhost');
+let windowPath = '/_magpie/plugin/0123456789abcdef0123456789abcdef/';
+let entryFile;
+let launch;
 const probeRoot = await mkdtemp(join(tmpdir(), 'magpie-desktop-probe-'));
 const plugin = join(probeRoot, 'plugin');
 const fakeUser = join(probeRoot, 'user');
 const localData = join(fakeUser, 'local');
 const codex = join(fakeUser, '.codex');
-const runtime = join(plugin, 'page', '.runtime');
+const runtime = join(plugin, 'ui', '.runtime');
 const firstId = '00000000-0000-0000-0000-000000000001';
 const secondId = '00000000-0000-0000-0000-000000000002';
 const firstAlias = 'first-inherited';
@@ -36,41 +37,47 @@ const versionArchive = join(syntheticLog + '.archive', '20261201T100000000-10-1'
 const indexFile = join(codex, 'session_index.jsonl');
 const config = Buffer.from([
     '\uFEFFmodel = "fixture-model"',
-    'openai_base_url = "http://127.0.0.1:3425/backend-api/codex" # preserve bytes',
+    'openai_base_url = "http://127.0.0.1:3489/magpie/backend-api/codex" # preserve bytes',
     '',
     '[model_providers.magpie]',
-    'base_url = "http://127.0.0.1:3425/v1"',
+    'base_url = "http://127.0.0.1:3489/magpie/v1"',
     '',
 ].join('\r\n'));
+const commandDirectory = join(probeRoot, 'commands');
 const apiPosts = [];
+const bridgeWrites = [];
 const messages = [];
-const upstreamReads = [];
-let service;
-let pulse;
-let pendingAnnouncement;
-let port = Number(process.env.MAGPIE_PROBE_PORT ?? 3488);
+let fixtureOptions = { retained: 'existing' };
+let loseNextReply = false;
+let failNextCompression = false;
+let nativePanel;
+let createController;
+let fixedState;
+let startNativePanel;
+let stopOptions;
 let foldCount = 4;
 let secondLastSeen = initialSecondLastSeen;
 let additionalSessions = [];
 let statisticsUnavailable = false;
 let forwardingMode = 'healthy';
 let biliHealthy = true;
-let gatewayMode = { version: 1, mode: 'direct', generation: 0 };
+let magpieHealthy = true;
 let threshold = 50_000;
 let closeBrowser;
 let nativeWindow;
 
 function report(message) {
-    console.log(message);
     if (message.startsWith('route-probe:')) {
         messages.push(JSON.parse(message.slice('route-probe:'.length)));
+    } else if (!message.startsWith('native asset ')) {
+        console.log(message);
     }
 }
 
-async function waitFor(label, predicate, timeout = 20_000) {
+async function waitFor(label, predicate, timeout = 20_000, after = 0) {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
-        const match = messages.find(predicate);
+        const match = messages.slice(after).find(predicate);
         if (match) {
             console.log(label + ' passed');
             return match;
@@ -177,21 +184,21 @@ function checkTwoChatSummary(panel, firstFolds, hasConflict) {
 async function fakeFetch(address, options) {
     const url = String(address);
     if (url === 'http://127.0.0.1:3425/__magpie/codex-bili') {
-        if (options?.method === 'POST') {
-            const next = JSON.parse(options.body);
-            assert.equal(next.generation, gatewayMode.generation);
-            gatewayMode = { version: 1, mode: next.mode, generation: next.generation + 1 };
-        }
-        return Response.json(gatewayMode);
+        return new Response(null, { status: 404 }); // official Magpie 0.1.5538
+    }
+    if (url === 'http://127.0.0.1:8787/__bili/config' && options?.method === 'PUT') {
+        const body = JSON.parse(options.body);
+        const update = JSON.parse(body.file);
+        assert.equal(update.existingSetting, true);
+        threshold = update.compress.nudgeGrowthTokens;
+        return Response.json({ ok: true });
     }
     assert.equal(options?.method ?? 'GET', 'GET', 'unexpected write to simulated upstream');
     if (url === 'http://127.0.0.1:8787/__bili/config') {
-        upstreamReads.push('threshold');
-        return Response.json({ compress: { nudgeGrowthTokens: threshold } });
+        const compress = { nudgeGrowthTokens: threshold };
+        return Response.json({ compress, raw: JSON.stringify({ compress, existingSetting: true }) });
     }
-
     if (url === 'http://127.0.0.1:8787/__bili/sessions') {
-        upstreamReads.push('savings');
         if (statisticsUnavailable) {
             return new Response(null, { status: 503 });
         }
@@ -236,193 +243,159 @@ async function fakeFetch(address, options) {
     }
 
     if (url === 'http://127.0.0.1:3425/') {
-        return Response.json({ name: 'magpie' });
+        return magpieHealthy ? Response.json({ name: 'magpie' }) : new Response(null, { status: 503 });
     }
 
     if (url === 'http://127.0.0.1:8787/bili/http://127.0.0.1:3425/') {
-        upstreamReads.push('forwarding-start');
-        try {
-            if (forwardingMode === 'timeout-once') {
-                forwardingMode = 'healthy';
-                await wait(3_000, undefined, { signal: options.signal });
-            } else if (forwardingMode === 'timeout-offline-once') {
-                forwardingMode = 'offline';
-                await wait(3_000, undefined, { signal: options.signal });
-            } else if (forwardingMode === 'offline') {
-                return new Response(null, { status: 503 });
-            }
-
-            return Response.json({ name: 'magpie' });
-        } finally {
-            upstreamReads.push('forwarding-end');
+        if (forwardingMode !== 'healthy' || !magpieHealthy) {
+            return new Response(null, { status: 503 });
         }
+        return Response.json({ name: 'magpie' });
     }
-
     assert.fail('unexpected fetch in isolated proxy fixture ' + url);
 }
 
-async function loadIsolatedPageSecret(dataDirectory) {
-    const entry = pathToFileURL(join(plugin, 'index.mjs')).href;
-    const keyFile = join(dataDirectory, 'CodexBiliMagpieRoute', 'panel-signing.key');
-    const script = `
-        import assert from 'node:assert/strict';
-        import { readFile } from 'node:fs/promises';
-        import { homedir } from 'node:os';
-
-        const [, entry, expectedHome, keyFile] = process.argv;
-        assert.equal(homedir(), expectedHome, 'Bun child must resolve the isolated home');
-
-        const { loadDesktopPageSecret } = await import(entry);
-        const firstKey = await loadDesktopPageSecret();
-        assert.equal(firstKey.length, 32);
-        assert.deepEqual(await readFile(keyFile), firstKey, 'the default signing key must use the platform directory');
-        assert.deepEqual(await loadDesktopPageSecret(), firstKey, 'the default signing key must be reused');
-    `;
-    await promisify(execFile)(process.execPath, ['--eval', script, '--', entry, fakeUser, keyFile], {
-        env: { ...process.env, HOME: fakeUser, USERPROFILE: fakeUser, LOCALAPPDATA: localData, CODEX_HOME: codex },
+async function startFixture() {
+    const controller = await createController();
+    nativePanel = await startNativePanel({
+        directory: runtime,
+        stateDirectory: commandDirectory,
+        optionsFile: null,
+        options: fixtureOptions,
+        request: (path, method, body, generation) => {
+            if (method === 'POST') {
+                apiPosts.push(path);
+                if (path === '/api/connect' && failNextCompression) {
+                    failNextCompression = false;
+                    forwardingMode = 'offline';
+                }
+            }
+            return controller.request(path, method, body, generation);
+        },
     });
-    console.log('default signing key location and reuse passed');
-    return await readFile(keyFile);
-}
-
-async function startFixture(startRouteService, pageSecret) {
-    service = await startRouteService({
-        port,
-        pageSecret,
-        fetcher: fakeFetch,
-        home: fakeUser,
-        env: { LOCALAPPDATA: localData, CODEX_HOME: codex, ACP_LOG_FILE: syntheticLog },
-    });
-    port = service.address().port;
-    const readyFile = join(runtime, 'startup-' + port + '.js');
-    service.on('request', (request, response) => {
-        const { method, url, headers } = request;
-        if (method === 'POST') {
-            apiPosts.push(url);
-        }
-
-        response.on('finish', () => {
-            console.log(JSON.stringify({
-                method,
-                url,
-                status: response.statusCode,
-                origin: headers.origin,
-                site: headers['sec-fetch-site'],
-                mode: headers['sec-fetch-mode'],
-                destination: headers['sec-fetch-dest'],
-            }));
-        });
-    });
-
-    async function announce() {
-        const ready = { state: 'ready', timestamp: Date.now() };
-        const temporary = readyFile + '.tmp';
-        await writeFile(temporary, 'window.codexBiliStartup = ' + JSON.stringify(ready) + ';\n');
-        await rename(temporary, readyFile);
-    }
-
-    await announce();
-    pulse = setInterval(() => {
-        pendingAnnouncement ??= announce()
-            .catch((error) => console.error(error))
-            .finally(() => {
-                pendingAnnouncement = undefined;
-            });
-    }, 800);
-    console.log('isolated loopback service listening on ' + port);
+    return nativePanel.instance;
 }
 
 async function stopFixture() {
-    clearInterval(pulse);
-    await pendingAnnouncement;
+    const old = nativePanel;
+    nativePanel = undefined;
+    await old?.close();
+}
 
-    if (service) {
-        const listener = service;
-        service = undefined;
-        await new Promise((resolve, reject) => {
-            listener.close((error) => error ? reject(error) : resolve());
-            listener.closeAllConnections();
-        });
-        console.log('isolated loopback service stopped');
+async function serveOptions(request, response) {
+    if (request.method === 'GET') {
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(fixtureOptions));
+        return;
     }
+    assert.equal(request.method, 'POST');
+    let body = '';
+    for await (const chunk of request) {
+        body += chunk.toString();
+        assert.ok(body.length < 4096);
+    }
+    const next = JSON.parse(body);
+    assert.equal(next.retained, 'existing', 'the panel must preserve unrelated plugin options');
+    assert.match(next.panelCommand?.id ?? '', /^[0-9a-f]{32}$/);
+    bridgeWrites.push(next.panelCommand.path);
+    fixtureOptions = next;
+    void nativePanel?.accept(next).catch((error) => console.error('fixture delivery failed:', error.message));
+    if (loseNextReply) {
+        loseNextReply = false;
+        response.writeHead(503).end(); // delivery succeeded but the bridge lost its reply
+        return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(next));
+}
+
+async function listen(server) {
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    return server.address().port;
+}
+
+async function closeServer(server) {
+    await new Promise((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+        server.closeAllConnections();
+    });
 }
 
 async function runWindows() {
     const modulePath = process.env.MAGPIE_PLAYWRIGHT_MODULE
         || join(repository, 'node_modules', 'playwright-core', 'index.mjs');
     const { chromium } = await import(pathToFileURL(modulePath).href);
-    const extensions = { html: 'text/html', js: 'text/javascript' };
+    const extensions = { html: 'text/html', js: 'text/javascript', css: 'text/css' };
     const source = windowOrigin + windowPath;
     const policy = [
         'sandbox allow-scripts',
         "default-src 'none'",
         'script-src ' + source,
         'style-src ' + source + " 'unsafe-inline'",
+        'img-src ' + source + ' data:',
+        'font-src ' + source,
+        'media-src ' + source,
         "connect-src 'none'",
         "frame-src 'none'",
+        "worker-src 'none'",
+        "object-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
         "frame-ancestors 'self'",
     ].join('; ');
 
     async function serveWindow(request, response) {
-        if (request.headers.host !== 'wails.localhost' || request.method !== 'GET') {
+        if (request.headers.host !== 'wails.localhost') {
             response.writeHead(403).end();
             return;
         }
-
         response.setHeader('Cache-Control', 'no-store');
         const path = new URL(request.url, windowOrigin).pathname;
-        console.log('windows asset ' + request.url);
+        if (path === '/_probe/options') {
+            await serveOptions(request, response);
+            return;
+        }
+        if (request.method !== 'GET') {
+            response.writeHead(405).end();
+            return;
+        }
         if (path === '/') {
             const frame = '<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" allow=""'
                 + ' src="' + launch + '" style="width:100%;height:95vh;border:0"></iframe>';
-            response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(frame);
+            response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+                .end('<!doctype html><meta charset="utf-8"><script src="/_probe/host.js"></script>' + frame);
             return;
         }
-
+        if (path === '/_probe/host.js') {
+            response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(await readFile(mockBridge));
+            return;
+        }
         const file = path.slice(windowPath.length);
-        const allowed = ['index.html', 'boot.js', 'launch-url.js', '_magpie/bridge.js'].includes(file)
-            || file === '.runtime/startup-' + port + '.js';
-        if (!path.startsWith(windowPath) || !allowed) {
+        const allowed = [entryFile, 'native-page.js', 'metrics.js', 'app.js', 'style.css',
+            '_magpie/bridge.js', '.runtime/panel-state.js'];
+        if (!path.startsWith(windowPath) || !allowed.includes(file)) {
             response.writeHead(404).end();
             return;
         }
-
         const mime = extensions[file.split('.').at(-1)] + '; charset=utf-8';
-        const body = file === '_magpie/bridge.js'
-            ? 'window.magpie = { ready: Promise.resolve() };'
-            : await readFile(join(plugin, 'page', file));
-        response.writeHead(200, {
-            'Content-Type': mime,
-            'Content-Security-Policy': policy,
-        }).end(body);
+        const body = await readFile(file === '_magpie/bridge.js' ? mockBridge : join(plugin, 'ui', file));
+        response.writeHead(200, { 'Content-Type': mime, 'Content-Security-Policy': policy }).end(body);
     }
-
     const shell = createServer((request, response) => {
         serveWindow(request, response).catch((error) => {
             const missing = error.code === 'ENOENT';
             if (!missing) {
                 console.error(error);
             }
-
             response.writeHead(missing ? 404 : 500).end();
         });
     });
-    await new Promise((resolve, reject) => {
-        shell.once('error', reject);
-        shell.listen(0, '127.0.0.1', resolve);
-    });
-    closeBrowser = () => new Promise((resolve) => {
-        shell.close(resolve);
-        shell.closeAllConnections();
-    });
-
+    const shellPort = await listen(shell);
+    closeBrowser = () => closeServer(shell);
     const browser = await chromium.launch({
         channel: 'msedge',
-        args: [
-            '--disable-features=IsolateSandboxedIframes',
-            '--no-proxy-server',
-            '--host-resolver-rules=MAP wails.localhost 127.0.0.1:' + shell.address().port,
-        ],
+        args: ['--no-proxy-server', '--host-resolver-rules=MAP wails.localhost 127.0.0.1:' + shellPort],
     });
     const closeShell = closeBrowser;
     closeBrowser = async () => {
@@ -435,9 +408,17 @@ async function runWindows() {
     const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     await context.addInitScript({ path: observer });
     const page = await context.newPage();
-    page.on('console', (event) => report(event.text()));
+    page.on('console', (event) => {
+        if (event.text().startsWith('route-probe:')) {
+            report(event.text());
+        }
+    });
     page.on('pageerror', (error) => console.error(error));
-    page.on('requestfailed', (request) => console.error(request.method(), request.url(), request.failure()));
+    page.on('request', (request) => {
+        if (!request.url().startsWith(windowOrigin + '/')) {
+            messages.push({ kind: 'external-request' });
+        }
+    });
     const screenshot = process.env.MAGPIE_PROBE_SCREENSHOT;
     if (screenshot) {
         const closeWindows = closeBrowser;
@@ -510,11 +491,13 @@ async function exerciseManyChats(page, originalIndex) {
     const targetId = additionalSessions.at(-1).id;
 
     async function refresh() {
-        const result = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/savings'
-            && response.request().method() === 'GET', { timeout: 12_000 });
-        await frame.getByRole('button', { name: '刷新' }).click();
-        assert.equal((await result).status(), 200);
-        await frame.locator('#refresh:enabled').waitFor({ state: 'visible' });
+        await nativePanel.refresh('savings', true);
+        const ready = page.waitForResponse((response) =>
+            new URL(response.url()).pathname === windowPath + '.runtime/panel-state.js');
+        await frame.getByRole('button', { name: '刷新', exact: true }).click();
+        assert.equal((await ready).status(), 200);
+        await frame.locator('body').evaluate(() => new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))));
     }
 
     await refresh();
@@ -649,85 +632,118 @@ async function exerciseManyChats(page, originalIndex) {
     console.log('35-chat totals, pagination, search, missing and zero fields, short IDs and narrow layout passed');
 }
 
-async function exerciseRouteStatus(page) {
-    const frame = page.frameLocator('iframe');
-    const refresh = frame.getByRole('button', { name: '刷新', exact: true });
-    const connect = frame.locator('#connect');
-    const feedback = frame.locator('#feedback');
-    const compressionReceipt = '下一轮将启用上下文压缩。';
-    const directReceipt = '下一轮将直连 Magpie。';
-    const configFile = join(codex, 'config.toml');
-    const chainState = (state) => frame.locator(`#chain-health[data-state="${state}"]`);
-    const healthy = chainState('healthy');
-    const checking = chainState('checking');
-    const unavailable = chainState('unavailable');
-
-    assert.equal(await connect.textContent(), '启用上下文压缩');
-    const start = upstreamReads.length;
-    forwardingMode = 'timeout-once';
-    await refresh.click();
-    await checking.waitFor({ timeout: 7_000 });
-    assert.equal(await checking.textContent(), '复查中');
-    assert.equal(await connect.isDisabled(), true);
-    await healthy.waitFor({ timeout: 7_000 });
-    const reads = upstreamReads.slice(start);
-    assert.deepEqual(reads.slice(0, 2), ['forwarding-start', 'forwarding-end']);
-    assert.deepEqual(reads.slice(2, 4).sort(), ['savings', 'threshold']);
-    assert.deepEqual(reads.slice(4), ['forwarding-start', 'forwarding-end']);
-    assert.deepEqual(apiPosts, []);
-    assert.deepEqual(await readFile(configFile), config);
-    console.log('a single forwarding timeout rechecks without another statistics read or write');
-
-    forwardingMode = 'offline';
-    await connect.click();
-    await checking.waitFor({ timeout: 7_000 });
-    assert.match(await feedback.textContent(), /本次接入的转发检查未通过/);
-    assert.deepEqual(await readFile(configFile), config);
-    assert.deepEqual(apiPosts, ['/api/connect']);
-    forwardingMode = 'healthy';
-    await frame.locator('#connect:enabled').waitFor({ timeout: 7_000 });
-    assert.deepEqual(apiPosts, ['/api/connect'], 'recovery must not replay the failed write');
-
-    await connect.click();
-    await frame.locator('#route-state[data-state="compression"]').waitFor();
-    assert.equal(await connect.isDisabled(), true);
-    assert.equal(await feedback.textContent(), compressionReceipt);
-    assert.deepEqual(await readFile(configFile), config);
-    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
-
-    const outageReadStart = upstreamReads.length;
-    forwardingMode = 'offline';
-    await checking.waitFor({ timeout: 24_000 });
-    await unavailable.waitFor({ timeout: 7_000 });
-    assert.equal(await unavailable.textContent(), '不可用');
-    assert.equal(await frame.locator('#bili-health').textContent(), '正常');
-    assert.equal(await frame.locator('#magpie-health').textContent(), '正常');
-    assert.equal(await feedback.textContent(), compressionReceipt);
-    assert.ok(upstreamReads.slice(outageReadStart).every((event) => event.startsWith('forwarding-')));
-    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
-
-    await frame.getByRole('button', { name: '切到 Magpie 直连', exact: true }).click();
-    await frame.locator('#route-state[data-state="direct"]').waitFor();
-    assert.deepEqual(await readFile(configFile), config);
-    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
-
-    biliHealthy = false;
-    forwardingMode = 'healthy';
-    await healthy.waitFor({ timeout: 7_000 });
-    assert.equal(await frame.locator('#bili-health').textContent(), '不可用');
-    assert.equal(await connect.isDisabled(), true, 'forwarding alone must not enable the connect write');
-    biliHealthy = true;
-    await frame.locator('#connect:enabled').waitFor({ timeout: 7_000 });
-    assert.equal(await connect.textContent(), '启用上下文压缩');
-    assert.equal(await feedback.textContent(), directReceipt);
-    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
-    console.log('automatic outage detection, unlocked fallback, read-only recovery and action receipts passed');
+async function clickControl(page, id) {
+    if (page) {
+        await page.frameLocator('iframe').locator('#' + id).click({ timeout: 9000 });
+        return;
+    }
+    nativeWindow.stdin.write(id + '\n');
 }
 
-function runNative() {
+async function exerciseRouteStatus(page) {
+    const count = messages.length;
+    forwardingMode = 'offline';
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('first isolated forwarding failure is marked for recheck',
+        (sample) => sample.chain === '复查中' && sample.connectDisabled, 12000, count);
+    await waitFor('repeat forwarding failure keeps a healthy agent and proxy visible',
+        (sample) => sample.chain === '不可用' && sample.bili === '正常' && sample.magpie === '正常'
+            && sample.connectDisabled, 18000, count);
+    assert.deepEqual(bridgeWrites, []);
+    forwardingMode = 'healthy';
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('a recovered data path enables compression without writing',
+        (sample) => sample.chain === '正常' && !sample.connectDisabled, 12000, count);
+
+    let after = messages.length;
+    failNextCompression = true;
+    await clickControl(page, 'connect');
+    await waitFor('failed user switch leaves direct mode and retains the reason',
+        (sample) => sample.route === 'direct' && sample.feedback?.includes('转发检查未通过'), 18000, after);
+    assert.equal(fixedState.status().generation, 0);
+    assert.deepEqual(apiPosts, ['/api/connect']);
+    forwardingMode = 'healthy';
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('failed command is never automatically repeated',
+        (sample) => sample.chain === '正常' && !sample.connectDisabled, 12000, after);
+    assert.deepEqual(apiPosts, ['/api/connect']);
+
+    after = messages.length;
+    loseNextReply = true;
+    await clickControl(page, 'connect');
+    await waitFor('compression committed once even when the options reply was lost',
+        (sample) => sample.route === 'compression' && sample.connectDisabled && !sample.disconnectDisabled
+            && sample.feedback?.includes('下一轮将启用上下文压缩'), 20000, after);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect']);
+    assert.equal(fixedState.status().generation, 1);
+
+    after = messages.length;
+    forwardingMode = 'offline';
+    biliHealthy = false;
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('proxy outage leaves the direct action usable',
+        (sample) => sample.route === 'compression' && sample.bili === '不可用' && !sample.disconnectDisabled,
+        14000, after);
+    await clickControl(page, 'disconnect');
+    await waitFor('explicit direct switch succeeds while Bili is offline',
+        (sample) => sample.route === 'direct' && sample.feedback?.includes('下一轮将直连 Magpie'), 20000, after);
+    assert.equal(fixedState.status().generation, 2);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect']);
+    assert.deepEqual(bridgeWrites, apiPosts);
+    assert.deepEqual(await readFile(join(codex, 'config.toml')), config);
+    biliHealthy = true;
+    forwardingMode = 'healthy';
+
+    // On restart, Magpie delivers saved options again. The old command must not be applied a second time.
+    after = messages.length;
+    const oldHost = nativePanel.instance;
+    await stopFixture();
+    const restarted = await startFixture();
+    assert.notEqual(oldHost, restarted);
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('restart keeps direct mode and accepts no old command',
+        (sample) => sample.route === 'direct' && !sample.connectDisabled && sample.chain === '正常', 15000, after);
+    assert.equal(fixedState.status().generation, 2);
+    assert.deepEqual(bridgeWrites, apiPosts);
+
+    after = messages.length;
+    await clickControl(page, 'threshold-save');
+    await waitFor('the retained draft is saved only after the explicit threshold button',
+        (sample) => sample.threshold?.includes('73,000') && sample.savingDisabled && sample.draft === '73000',
+        18000, after);
+    assert.equal(threshold, 73000);
+    assert.deepEqual(apiPosts, ['/api/connect', '/api/connect', '/api/disconnect', '/api/threshold/change']);
+    assert.deepEqual(bridgeWrites, apiPosts);
+
+    after = messages.length;
+    magpieHealthy = false;
+    await nativePanel.refresh('status', true);
+    await clickControl(page, 'refresh');
+    await waitFor('Magpie going offline leaves the local page readable and prevents compression',
+        (sample) => sample.kind === 'panel' && sample.magpie === '不可用' && sample.connectDisabled
+            && sample.draft === '73000', 14000, after);
+    assert.deepEqual(bridgeWrites, apiPosts);
+}
+
+async function runNative() {
     const binary = process.argv[2];
     assert.ok(binary, 'provide the compiled AppKit probe as the first argument');
-    nativeWindow = spawn(binary, [join(plugin, 'page'), launch, observer], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const options = createServer((req, res) => {
+        if (req.url !== '/_probe/options') {
+            res.writeHead(404).end();
+            return;
+        }
+        serveOptions(req, res).catch(() => res.writeHead(500).end());
+    });
+    const port = await listen(options);
+    stopOptions = () => closeServer(options);
+    nativeWindow = spawn(binary, [join(plugin, 'ui'), launch, observer, mockBridge,
+        'http://127.0.0.1:' + port + '/_probe/options'], { stdio: ['pipe', 'pipe', 'pipe'] });
     nativeWindow.on('error', (error) => console.error(error));
     const exit = new Promise((resolve) => nativeWindow.once('close', resolve));
     closeBrowser = async () => {
@@ -740,13 +756,14 @@ function runNative() {
 
 try {
     const manifest = JSON.parse(await readFile(join(packageDirectory, 'package.json'), 'utf8'));
+    assert.equal(manifest.magpie.page.file, 'ui/panel.html', 'the installed host must select the native entry');
+    entryFile = basename(manifest.magpie.page.file);
+    launch = windowOrigin + windowPath + entryFile + (isMac ? '' : '?_o=http%3A%2F%2Fwails.localhost');
     for (const file of manifest.files) {
         const target = join(plugin, file);
         await mkdir(dirname(target), { recursive: true });
         await cp(join(packageDirectory, file), target);
     }
-
-    await mkdir(runtime, { recursive: true });
     await mkdir(codex, { recursive: true });
     await writeFile(join(codex, 'config.toml'), config);
     const index = [
@@ -762,92 +779,136 @@ try {
     await writeFile(join(versionArchive, 'synthetic-proxy.log'),
         completedRoute(secondId, secondId, 1, 79) + routeLine(secondAlias, secondId));
 
-    const { startRouteService } = await import(pathToFileURL(join(plugin, 'service.mjs')).href);
-    const dataDirectory = isMac ? join(fakeUser, 'Library', 'Application Support') : localData;
-    const pageSecret = await loadIsolatedPageSecret(dataDirectory);
-    await startFixture(startRouteService, pageSecret);
-    if (port !== 3488) {
-        const boot = join(plugin, 'page', 'boot.js');
-        await writeFile(boot, (await readFile(boot, 'utf8')).replaceAll('3488', String(port)));
-        console.log('launcher port rewritten only in the temporary test copy');
-    }
 
-    let windowsPage;
+    const module = (file) => import(pathToFileURL(join(plugin, file)).href);
+    ({ startNativePanel } = await module('native-panel.mjs'));
+    const { createPanelController } = await module('panel-controller.mjs');
+    const { createFixedState } = await module('fixed-state.mjs');
+    const { createBiliClient } = await module('bili.mjs');
+    const { checkRouteHealth } = await module('route-config.mjs');
+    const directories = {
+        home: fakeUser,
+        platform: process.platform,
+        env: { LOCALAPPDATA: localData, CODEX_HOME: codex, ACP_LOG_FILE: syntheticLog },
+    };
+    const bili = createBiliClient(fakeFetch, undefined, directories);
+    const health = () => checkRouteHealth(fakeFetch);
+    createController = async () => {
+        fixedState = await createFixedState({ directories, bili, fetcher: fakeFetch, health });
+        return createPanelController({ ...directories, bili, fetcher: fakeFetch, health, fixedRouter: { state: fixedState } });
+    };
+
+    let page;
     if (isMac) {
-        runNative();
+        await runNative();
     } else {
-        windowsPage = await runWindows();
+        page = await runWindows();
     }
-
-    const initial = await waitFor('initial panel includes both indexed chats after a zero-usage crossing', (value) =>
-        value.kind === 'panel' && value.route === 'direct' && value.savings?.folds === '16'
-        && value.savings.net === '135' && value.threshold?.includes('50,000')
-        && value.draft === '73000' && value.savingDisabled === false);
+    const cold = await waitFor('cold start renders the static panel before a daemon exists',
+        (sample) => sample.kind === 'panel' && sample.url === launch && sample.connectDisabled
+            && sample.disconnectDisabled && sample.connection?.includes('自动重连'));
+    assert.deepEqual(bridgeWrites, []);
+    await mkdir(runtime, { recursive: true });
+    const invalidSnapshot = { protocol: 2, heartbeat: Date.now(), instance: 'a'.repeat(32), reads: {}, receipts: [] };
+    await writeFile(join(runtime, 'panel-state.js'), 'window.codexBiliNativeSnapshot = ' + JSON.stringify(invalidSnapshot));
+    await waitFor('unsupported snapshot keeps the cold page readable without accepting writes',
+        (sample) => sample.kind === 'alive' && sample.invalidProtocol && sample.connectDisabled && sample.disconnectDisabled,
+        10000, messages.length);
+    const initialInstance = await startFixture();
+    const initial = await waitFor('initial panel includes both indexed chats after a zero-usage crossing',
+        (value) => value.kind === 'panel' && value.documentId === cold.documentId && value.route === 'direct'
+            && value.savings?.folds === '16' && value.savings.net === '135'
+            && value.threshold?.includes('50,000') && value.draft === '73000' && !value.savingDisabled);
     checkChats(initial.chats, 4, false, false);
     checkTwoChatSummary(initial, 4, false);
-    assert.equal(new URLSearchParams(new URL(initial.url).hash.slice(1)).get('launch'), launch);
+    assert.equal(initial.url, launch);
 
     await stopFixture();
-    const offline = await waitFor('offline panel retains both chats and the draft', (value) =>
-        value.kind === 'panel' && value.documentId === initial.documentId && value.connection?.includes('自动重连')
-        && value.savings?.folds === '16' && value.draft === '73000' && value.savingDisabled === true);
+    const offline = await waitFor('stale heartbeat locks writes and retains chats and the draft',
+        (value) => value.documentId === initial.documentId && value.connection?.includes('自动重连')
+            && value.savings?.folds === '16' && value.draft === '73000' && value.savingDisabled);
     assert.deepEqual(offline.chats, initial.chats);
     assert.deepEqual(offline.savings, initial.savings);
+    await wait(16_200); // exceed the old launcher navigation timeout after the offline UI appears
+    await waitFor('long outage keeps the original native frame and its draft',
+        (value) => value.kind === 'alive' && value.documentId === initial.documentId && value.url === launch
+            && value.draft === '73000' && value.savingDisabled, 5000, messages.length);
+    assert.deepEqual(bridgeWrites, []);
 
     foldCount = 7;
     secondLastSeen = updatedSecondLastSeen;
     threshold = 60_000;
     statisticsUnavailable = true;
-    await startFixture(startRouteService, pageSecret);
-    const failed = await waitFor('failed statistics GET retains both chats', (value) =>
-        value.kind === 'panel' && value.documentId === initial.documentId
-        && value.savingsStatus?.includes('统计刷新失败') && value.threshold?.includes('60,000'));
+    const replacement = await startFixture();
+    assert.notEqual(replacement, initialInstance);
+    const failed = await waitFor('statistics failure after restart preserves rows while the threshold recovers',
+        (value) => value.documentId === initial.documentId && value.savingsStatus?.includes('统计刷新失败')
+            && value.threshold?.includes('60,000'));
     assert.deepEqual(failed.chats, initial.chats);
     assert.deepEqual(failed.savings, initial.savings);
 
     statisticsUnavailable = false;
-    const refreshed = await waitFor('statistics recovery reorders the two existing rows', (value) =>
-        value.kind === 'panel' && value.documentId === initial.documentId && value.route === 'direct'
-        && value.savings?.folds === '19' && value.threshold?.includes('60,000')
-        && value.draft === '73000' && value.savingsStatus === '' && value.savingDisabled === false);
+    await nativePanel.refresh('savings', true);
+    const refreshed = await waitFor('the recovered native document reorders the same original rows',
+        (value) => value.documentId === initial.documentId && value.route === 'direct'
+            && value.savings?.folds === '19' && value.savings.net === '135' && value.threshold?.includes('60,000')
+            && value.draft === '73000' && value.savingsStatus === '' && !value.savingDisabled);
     checkChats(refreshed.chats, 7, true, false);
     checkTwoChatSummary(refreshed, 7, false);
     assert.deepEqual(refreshed.chats.map(({ node }) => node), initial.chats.map(({ node }) => node).reverse());
 
-    await stopFixture();
-    await waitFor('long outage goes back to the original native launcher', (value) => value.kind === 'launcher'
-        && value.documentId > initial.documentId && value.url === launch && value.startup, 30_000);
-
     await appendFile(syntheticLog, routeLine(secondId, firstId));
-    await startFixture(startRouteService, pageSecret);
-    const reopened = await waitFor('reopened panel labels conflicting values and excludes them from totals', (value) =>
-        value.kind === 'panel' && value.documentId > initial.documentId && value.route === 'direct'
-        && value.savings?.folds === '7' && value.savings.net === '140'
-        && value.threshold?.includes('60,000') && value.draft === '60000');
-    checkChats(reopened.chats, 7, true, true);
-    checkTwoChatSummary(reopened, 7, true);
-    assert.equal(new URLSearchParams(new URL(reopened.url).hash.slice(1)).get('launch'), launch);
-    if (windowsPage) {
-        await exerciseManyChats(windowsPage, index);
+    await nativePanel.refresh('savings', true);
+    const conflict = await waitFor('the open page excludes conflicting values without losing the draft',
+        (value) => value.documentId === initial.documentId && value.route === 'direct' &&
+            value.savings?.folds === '7' && value.savings.net === '140' && value.draft === '73000');
+    checkChats(conflict.chats, 7, true, true);
+    checkTwoChatSummary(conflict, 7, true);
+    if (page) {
+        await exerciseManyChats(page, index);
     }
 
-    assert.deepEqual(apiPosts, [], 'the loopback service must not receive a POST');
-    const browserPosts = messages.filter((value) => value.kind === 'fetch-post');
-    assert.deepEqual(browserPosts, [], 'the browser must not attempt a fetch POST');
+    assert.deepEqual(apiPosts, []);
+    assert.deepEqual(bridgeWrites, []);
     assert.deepEqual(await readFile(join(codex, 'config.toml')), config);
     assert.equal(await readFile(indexFile, 'utf8'), index);
-    const artifacts = await readdir(join(dataDirectory, 'CodexBiliMagpieRoute'));
-    assert.deepEqual(artifacts, ['panel-signing.key']);
-    console.log('read-only recovery passed: zero POST, original Codex bytes, only a signing key');
+    await exerciseRouteStatus(page);
 
-    if (windowsPage) {
-        await exerciseRouteStatus(windowsPage);
+    // A fresh Magpie process creates a new native URL and discards the old iframe.
+    await closeBrowser();
+    closeBrowser = undefined;
+    await stopOptions?.();
+    stopOptions = undefined;
+    await stopFixture();
+    windowPath = '/_magpie/plugin/fedcba9876543210fedcba9876543210/';
+    const oldLaunch = launch;
+    launch = windowOrigin + windowPath + entryFile + (isMac ? '' : '?_o=http%3A%2F%2Fwails.localhost');
+    const beforeReopen = messages.length;
+    magpieHealthy = true;
+    await startFixture();
+    if (isMac) {
+        await runNative();
+    } else {
+        page = await runWindows();
     }
+    await waitFor('fresh native URL reopens with the persisted mode and threshold after restart',
+        (sample) => sample.kind === 'panel' && sample.url === launch && sample.route === 'direct'
+            && !sample.connectDisabled && sample.magpie === '正常' && sample.threshold?.includes('73,000'),
+        20000, beforeReopen);
+    assert.equal(fixedState.status().generation, 2);
+    assert.deepEqual(bridgeWrites, ['/api/connect', '/api/connect', '/api/disconnect', '/api/threshold/change']);
+    assert.deepEqual(bridgeWrites, apiPosts);
+    assert.deepEqual(messages.filter((value) => ['fetch-post', 'script-error', 'csp', 'external-request'].includes(value.kind)), []);
+    assert.ok(messages.slice(0, beforeReopen).filter((value) => value.kind === 'panel').every((value) => value.url === oldLaunch));
+    assert.ok(messages.slice(beforeReopen).filter((value) => value.kind === 'panel').every((value) => value.url === launch));
+    console.log('Native panel recovery, stock routing state and command receipts passed; zero automatic writes.');
 } finally {
     try {
         await closeBrowser?.();
     } finally {
+        await stopOptions?.();
         await stopFixture();
+        assert.ok(dirname(probeRoot) === tmpdir() && basename(probeRoot).startsWith('magpie-desktop-probe-'));
         await rm(probeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 }

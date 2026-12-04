@@ -1,9 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createBiliClient } from './bili.mjs';
-import { createGatewaySwitch } from './gateway-switch.mjs';
-import { checkRouteHealth, createRouteConfig, RouteError } from './route-config.mjs';
+import { createOwnerHandler, OWNER_PATH } from './daemon-owner.mjs';
+import { ACTIONS, createPanelController, panelErrorStatus, READS } from './panel-controller.mjs';
 
 const HOST = '127.0.0.1';
 const PORT = 3488;
@@ -13,19 +12,13 @@ const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v22';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v25';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
     { path: '/app.js?v=18', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
     { path: '/metrics.js?v=20', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
     { path: '/style.css?v=20', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
-const READS = new Set(['/api/status', '/api/savings', '/api/threshold']);
-const ACTIONS = new Map([
-    ['/api/connect', 'compression'],
-    ['/api/disconnect', 'direct'],
-]);
-
 function makePageTokens(secret = randomBytes(32)) {
     // Keep credentials valid across host restarts of the same panel. An updated panel reloads once.
     const signature = (nonce) => createHmac('sha256', secret).update(SERVICE_ID + ':' + nonce).digest('base64url');
@@ -108,16 +101,23 @@ export async function startRouteService({
     platform = process.platform,
     home,
     fetcher = globalThis.fetch,
-    bili = createBiliClient(fetcher, undefined, { env, platform, home }),
+    bili, fixedRouter, fixedPrefix, health, acceptOptions, retire, setLogin, upstreamController,
     pageSecret,
 } = {}) {
-    const routeConfig = createRouteConfig({ env, platform, home, fetcher });
-    const gateway = createGatewaySwitch({ fetcher, bili, pageSecret, env, platform, home });
+    const controller = upstreamController ?? createPanelController({
+        env, platform, home, fetcher, bili, fixedRouter, fixedPrefix, health, pageSecret, setLogin,
+    });
     const tokens = makePageTokens(pageSecret);
     // A new listener can replace the old one between health checks without changing the version.
     const instance = randomBytes(16).toString('hex');
-    const template = await readFile(new URL('./ui/index.html', import.meta.url), 'utf8');
+    const template = await readFile(new URL('./ui/panel.html', import.meta.url), 'utf8');
+    const owner = createOwnerHandler(pageSecret, instance, acceptOptions, retire, controller.request);
     const page = template
+        .replace(/<script\b[^>]*\bdata-native-only\b[^>]*><\/script>/gi, '')
+        .replace(/(src|href)="(?!\/)(app\.js|metrics\.js|style\.css|launch-url\.js)/g, '$1="/$2')
+        .replace('href="/style.css"', 'href="/style.css?v=20"')
+        .replace('src="/app.js"', 'src="/app.js?v=18"')
+        .replace('src="/metrics.js"', 'src="/metrics.js?v=20"')
         .replace(VERSION_PLACEHOLDER, SERVICE_ID)
         .replace(INSTANCE_PLACEHOLDER, instance);
     const assets = new Map(await Promise.all(ASSETS.map(async ({ path, file, type }) => {
@@ -125,8 +125,6 @@ export async function startRouteService({
         return [path, { type, body }];
     })));
 
-    let switching;
-    let savingThreshold = false;
     let expectedHost = HOST + ':' + port;
     const handle = async (request, response) => {
         const origin = 'http://' + expectedHost;
@@ -150,6 +148,10 @@ export async function startRouteService({
         }
 
         const path = request.url;
+        if (path === OWNER_PATH && (acceptOptions || retire)) {
+            await owner(request, response);
+            return;
+        }
         if (request.method === 'GET' && path === '/plugin-health') {
             response.setHeader('Vary', 'Origin');
             if (request.headers.origin === undefined || request.headers.origin === 'null') {
@@ -243,82 +245,32 @@ export async function startRouteService({
             return;
         }
 
-        if (path === '/api/savings' || path === '/api/threshold') {
-            try {
-                const result = path === '/api/savings' ? await bili.savings() : await bili.threshold();
-                sendJson(response, 200, result);
-            } catch (error) {
-                sendBiliError(response, error);
-            }
-
-            return;
-        }
-
-        if (thresholdWrite) {
-            if (savingThreshold) {
-                sendJson(response, 409, { error: 'threshold_busy' });
-                return;
-            }
-
-            savingThreshold = true;
-            try {
+        try {
+            let body;
+            if (thresholdWrite) {
                 const change = await readThresholdChange(request);
                 if (!change) {
                     sendJson(response, 400, { error: 'threshold_invalid' });
                     return;
                 }
-
-                sendJson(response, 200, await bili.setThreshold(...change));
-            } catch (error) {
-                sendBiliError(response, error);
-            } finally {
-                savingThreshold = false;
+                body = change.join(',');
             }
-
-            return;
-        }
-
-        if (path === '/api/status') {
-            const [routeResult, health, gatewayResult] = await Promise.all([
-                routeConfig.status()
-                    .then((routes) => ({ routes }))
-                    .catch((error) => ({ error: error instanceof RouteError ? error.code : 'helper_unavailable' })),
-                checkRouteHealth(fetcher),
-                gateway.get()
-                    .then((mode) => ({ gateway: mode }))
-                    .catch((error) => ({ gatewayError: error.code })),
-            ]);
-            sendJson(response, 200, { ...routeResult, ...gatewayResult, health });
-            return;
-        }
-
-        if (switching && switching.mode !== action) {
-            sendJson(response, 409, { error: 'switch_in_progress' });
-            return;
-        }
-
-        if (!switching) {
-            const change = async () => {
-                const routes = await routeConfig.status();
-                if (routes.some(({ mode }) => mode !== 'direct')) {
-                    throw new RouteError('fixed_routes_required');
-                }
-
-                return gateway.set(action);
-            };
-            const promise = change().finally(() => {
-                switching = undefined;
-            });
-            switching = { mode: action, promise };
-        }
-        try {
-            sendJson(response, 200, await switching.promise);
+            sendJson(response, 200, await controller.request(path, method, body));
         } catch (error) {
-            const reason = error instanceof RouteError ? error.code : 'helper_unavailable';
-            const code = reason === 'route_conflict' || reason === 'fixed_routes_required'
-                || reason.startsWith('checkpoint_') ? 409 : 503;
-            const actual = await gateway.get().catch(() => undefined);
-            sendJson(response, code, { error: reason, gateway: actual });
+            if (thresholdWrite || path === '/api/savings' || path === '/api/threshold') {
+                if (error.code === 'threshold_busy') {
+                    sendJson(response, 409, { error: error.code });
+                } else {
+                    sendBiliError(response, error);
+                }
+                return;
+            }
+            const reason = error.code ?? 'helper_unavailable';
+            if (reason === 'switch_in_progress') {
+                sendJson(response, 409, { error: reason });
+                return;
+            }
+            sendJson(response, panelErrorStatus(reason), { error: reason, gateway: await controller.actual() });
         }
     };
 
@@ -342,5 +294,7 @@ export async function startRouteService({
         });
     });
 
+    server.panelRequest = controller.request;
+    server.panelInstance = instance;
     return server;
 }

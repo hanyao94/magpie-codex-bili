@@ -352,6 +352,45 @@ test('confirmed chats retain conflicted same-ID values without counting them in 
     assert.deepEqual(summarizeDesktopSessions(records, new Map(), index).chats, []);
 });
 
+test('an indexed HTTP-only Desktop ledger remains visible before WebSocket attribution exists', async (t) => {
+    const home = await temporaryDirectory(t);
+    const log = join(home, 'bili.log');
+    const local = {
+        id: FIRST_CHAT, protocol: 'responses', upstreamOrigin: 'http://127.0.0.1:3425',
+        clientHint: 'Codex Desktop/0.173', requests: 136, hasLedger: true,
+        foldCount: 4, grossSaved: 19, repayCost: 1, summaryCost: 2, netSaved: 16, lastSeen: 8000,
+    };
+    const sessions = [
+        local,
+        { ...local, id: SECOND_CHAT, clientHint: 'Codex CLI/0.173' },
+        { ...local, id: UNINDEXED_CHAT },
+        { ...local, id: ALIAS_ONLY_CHAT, upstreamOrigin: 'http://127.0.0.1:9000' },
+    ];
+    const names = [FIRST_CHAT, SECOND_CHAT, ALIAS_ONLY_CHAT].map((id) => JSON.stringify({ id, thread_name: '本机标题' }));
+    await writeFile(join(home, 'session_index.jsonl'), names.join('\n'));
+    await writeFile(log, '2026-12-01T10:00:00.000 [info] [sess=' + FIRST_CHAT
+        + '] [v=0.1.218] forward POST → http://<private-host>:3425/backend-api/codex/responses\n');
+    const client = createBiliClient(async () => Response.json({ sessions }), undefined, {
+        home, env: { CODEX_HOME: home, ACP_LOG_FILE: log },
+    });
+
+    const history = await client.savings();
+    assert.deepEqual(history.chats.map(({ id }) => id), [FIRST_CHAT]);
+    assert.equal(history.chats[0].summaryStatus, 'indexed_ledger');
+    assert.equal(history.chats[0].title, '本机标题');
+    assert.equal(history.chats[0].lastSeen, 8000);
+    assert.equal(history.chats[0].folds.count, 4);
+    assert.equal(history.measuredCount, 0);
+    assert.equal(history.totals, null);
+
+    await writeFile(log, requestLog(routeRequest(FIRST_CHAT, FIRST_CHAT, { usage: { input_tokens: 35 } })));
+    const verified = await client.savings();
+    assert.deepEqual(verified.chats.map(({ id }) => id), [FIRST_CHAT]);
+    assert.equal(verified.chats[0].summaryStatus, 'included');
+    assert.equal(verified.totals.foldCount, 4);
+    assert.equal(verified.measuredCount, 1);
+});
+
 test('savings GET includes both original ledgers after six verified zero-usage crossings', async (context) => {
     const home = await temporaryDirectory(context);
     const log = join(home, 'proxy.log');

@@ -249,14 +249,19 @@ test('both desktop launch and fallback accept only the supported native page add
     }
 });
 
-test('both HTML documents serve the same versioned launch guard', async (context) => {
+test('native assets stay in the Magpie page and the signed HTTP panel serves its versioned resources', async (context) => {
     const run = await fixture(context);
     const source = await readFile(new URL('./page/launch-url.js', import.meta.url), 'utf8');
-    const launcher = await readFile(new URL('./page/index.html', import.meta.url), 'utf8');
-    assert.match(launcher, /src="launch-url\.js\?v=1"[\s\S]*src="boot\.js\?v=10"/);
+    const native = await readFile(new URL('./ui/panel.html', import.meta.url), 'utf8');
+    assert.match(native, /data-native-only src="_magpie\/bridge\.js"/);
+    assert.match(native, /data-native-only src="native-page\.js"/);
 
     const { html } = await loadPage(run.origin);
-    assert.match(html, /src="\/launch-url\.js\?v=1"[\s\S]*src="\/app\.js\?v=18"/);
+    assert.doesNotMatch(html, /data-native-only|_magpie\/bridge\.js|native-page\.js/);
+    for (const path of ['/app.js?v=18', '/metrics.js?v=20', '/style.css?v=20']) {
+        assert.ok(html.includes('="' + path + '"'));
+        assert.equal((await send(run.origin + path, { headers: {} })).response.statusCode, 200);
+    }
     const asset = await send(run.origin + '/launch-url.js?v=1', { headers: {} });
     assert.equal(asset.response.statusCode, 200);
     assert.equal(asset.text, source);

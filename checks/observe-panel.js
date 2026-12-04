@@ -106,6 +106,12 @@
             threshold,
             draft: input?.value,
             savingDisabled: document.querySelector('#threshold-save')?.disabled,
+            connectDisabled: document.querySelector('#connect')?.disabled,
+            disconnectDisabled: document.querySelector('#disconnect')?.disabled,
+            chain: text('chain-health'),
+            bili: text('bili-health'),
+            magpie: text('magpie-health'),
+            feedback: text('feedback'),
             connection: text('connection-status'),
             startup: text('startup'),
         };
@@ -128,5 +134,15 @@
         }
     });
     setInterval(observe, 150);
+    setInterval(() => report({
+        kind: 'alive',
+        documentId,
+        url: location.href,
+        draft: document.querySelector('#growth-tokens')?.value,
+        savingDisabled: document.querySelector('#threshold-save')?.disabled,
+        connectDisabled: document.querySelector('#connect')?.disabled,
+        disconnectDisabled: document.querySelector('#disconnect')?.disabled,
+        invalidProtocol: window.codexBiliNativeSnapshot?.protocol === 2,
+    }), 1000);
     addEventListener('DOMContentLoaded', observe, { once: true });
 })();

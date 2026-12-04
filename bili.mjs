@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { readCodexChatIndex } from './codex-chat-index.mjs';
 import { normalizeCodexId, readCodexRouteEvidence } from './proxy-history.mjs';
+import { MAGPIE_ORIGIN } from './route-config.mjs';
 
 const BILI_ORIGIN = 'http://127.0.0.1:8787';
 const DEFAULT_GROWTH_TOKENS = 50_000;
@@ -11,6 +12,8 @@ const USD_LEDGER_SCALE = 10_000;
 const LEDGER_FIELDS = ['grossSaved', 'netSaved', 'repayCost', 'summaryCost', 'foldCount'];
 const CHECKPOINT_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
 const CHECKPOINT_REQUEST_TIMEOUT = 40_000;
+const STATISTICS_TIMEOUT = 70_000;
+const CHAT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 class BiliError extends Error {
     constructor(code) {
@@ -82,7 +85,7 @@ function sessionFolds(session) {
     };
 }
 
-function groupDesktopSessions(desktop, routeEvidence) {
+function groupDesktopSessions(desktop, routeEvidence, index) {
     const groups = new Map();
     const recordsById = new Map();
     let unresolved = 0;
@@ -116,14 +119,27 @@ function groupDesktopSessions(desktop, routeEvidence) {
         group.unverified = association === null ? sameId : undefined;
     }
 
+    // HTTP forwarding has no WebSocket handshake evidence. An indexed same-ID ledger
+    // stays visible as history without contributing unconfirmed savings to the totals.
+    for (const [id, ledger] of recordsById) {
+        if (!index?.has(id) || groups.has(id) || routeEvidence.has(id) || !CHAT_ID.test(id)
+            || ledger.protocol !== 'responses' || ledger.upstreamOrigin !== MAGPIE_ORIGIN
+            || !Number.isSafeInteger(ledger.requests) || ledger.requests <= 0) {
+            continue;
+        }
+        groups.set(id, { id, indexedLedger: ledger, lastSeen: sessionTime(ledger) });
+    }
+
     return { groups: [...groups.values()], unresolved };
 }
 
 function projectDesktopChat(group, index) {
-    const session = group.primary ?? group.unverified;
+    const session = group.primary ?? group.unverified ?? group.indexedLedger;
     const measured = isLedger(session);
     let summaryStatus = 'incomplete_ledger';
-    if (group.unverified) {
+    if (group.indexedLedger) {
+        summaryStatus = 'indexed_ledger';
+    } else if (group.unverified) {
         summaryStatus = 'unverified_same_id';
     } else if (measured) {
         summaryStatus = 'included';
@@ -147,7 +163,7 @@ export function summarizeDesktopSessions(sessions, routeEvidence, index = null) 
     }
 
     const desktop = sessions.filter(isDesktop);
-    const { groups, unresolved } = groupDesktopSessions(desktop, routeEvidence);
+    const { groups, unresolved } = groupDesktopSessions(desktop, routeEvidence, index);
     const listed = groups
         .filter(({ id }) => index === null || index.has(id))
         .sort((a, b) => (b.lastSeen ?? -Infinity) - (a.lastSeen ?? -Infinity) || a.id.localeCompare(b.id));
@@ -219,9 +235,9 @@ function parseConfig(raw) {
 }
 
 export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGIN, directories = {}) {
-    async function call(path, options = {}, checkpoint = false) {
+    async function call(path, options = {}, checkpoint = false, timeout = checkpoint ? CHECKPOINT_REQUEST_TIMEOUT : 4500) {
         try {
-            const deadline = AbortSignal.timeout(checkpoint ? CHECKPOINT_REQUEST_TIMEOUT : 4500);
+            const deadline = AbortSignal.timeout(timeout);
             const response = await fetcher(origin + path, {
                 ...options,
                 redirect: 'error',
@@ -296,7 +312,7 @@ export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGI
             return local?.trim();
         },
         async savings() {
-            const result = await call('/__bili/sessions');
+            const result = await call('/__bili/sessions', {}, true, STATISTICS_TIMEOUT);
             if (!Array.isArray(result?.sessions)) {
                 throw new BiliError('stats_unavailable');
             }
@@ -307,8 +323,8 @@ export function createBiliClient(fetcher = globalThis.fetch, origin = BILI_ORIGI
                 throw new BiliError('stats_unavailable');
             }
 
-            const originalIds = new Set([...evidence.values()].filter(Boolean));
-            const index = await readCodexChatIndex(originalIds, directories);
+            const candidateIds = new Set([...ids, ...evidence.values()].filter(Boolean));
+            const index = await readCodexChatIndex(candidateIds, directories);
             return summarizeDesktopSessions(result.sessions, evidence, index);
         },
         async threshold() {

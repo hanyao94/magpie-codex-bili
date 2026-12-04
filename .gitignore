@@ -4,3 +4,4 @@
 page/startup-*.js
 page/startup-*.tmp
 /page/.runtime/
+/ui/.runtime/
