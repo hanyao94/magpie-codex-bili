@@ -55,6 +55,20 @@ async function snapshot(file) {
         mtimeNs: String(metadata.mtimeNs), size: bytes.length };
 }
 
+async function parsedConfig() {
+    const result = await run(env.MAGPIE_BUN, ['-e',
+        'console.log(JSON.stringify(Bun.TOML.parse(await Bun.file(process.argv[1]).text())))', config], { env });
+    return JSON.parse(result.stdout);
+}
+
+function requireFixedEntry(document) {
+    assert.equal(document.openai_base_url, fixed + '/backend-api/codex');
+    if (scenario === 'magpie') {
+        assert.equal(document.model_provider, 'magpie');
+        assert.equal(document.model_providers.magpie.base_url, fixed + '/v1');
+    }
+}
+
 const work = await mkdtemp(join(RUNNER_TEMP, 'magpie-first-install-'));
 const evidence = join(RUNNER_TEMP, 'first-install-evidence');
 const codexHome = join(work, 'codex');
@@ -235,13 +249,13 @@ try {
         const address = 'http://127.0.0.1:' + debugPort;
         await until('official desktop WebView2', () => jsonAt(address + '/json/version'), 90_000);
         browser = await chromium.connectOverCDP(address);
-        page = await until('Magpie desktop main window', async () => {
+        page = await until('Magpie desktop main window with the plugin sidebar', async () => {
             for (const window of browser.contexts().flatMap((context) => context.pages())) {
-                if (await window.locator('#nav').count()) {
+                if (await window.locator('button[data-plugin-page]').filter({ hasText: 'Codex 上下文压缩' }).count()) {
                     return window;
                 }
             }
-        });
+        }, 90_000);
     } else {
         await until('official Magpie web host', () => occupied(3430));
         browser = await webkit.launch();
@@ -273,10 +287,8 @@ try {
     const observed = frame.locator('#route-observed');
     assert.match(await observed.innerText(), /等待/);
     const activeConfig = await readFile(config, 'utf8');
-    const { stdout: document } = await run(env.MAGPIE_BUN, ['-e',
-        'console.log(JSON.stringify(Bun.TOML.parse(await Bun.file(process.argv[1]).text())))', config], { env });
-    const parsed = JSON.parse(document);
-    assert.equal(parsed.openai_base_url, fixed + '/backend-api/codex');
+    const parsed = await parsedConfig();
+    requireFixedEntry(parsed);
     if (scenario === 'default') {
         assert.equal(parsed.model_provider, undefined);
         assert.equal(parsed.model_providers?.magpie, undefined);
@@ -320,8 +332,17 @@ try {
         authentication: login ? 'synthetic ChatGPT account verified by account/read' : 'Magpie local bearer',
         codexPid: firstPid, threadId, first, ledger, magpieUsage: firstUsage, upstream: upstream.calls.at(-1) });
 
+    // Codex can persist its own first-run preferences when it starts. Isolate the button's write
+    // window from both real process launches, and keep checking the routing keys across all stages.
+    const beforeSwitch = await snapshot(config);
+    const afterFirstTurn = await parsedConfig();
+    requireFixedEntry(afterFirstTurn);
+    await record('codex-settings-after-first-turn', { config: beforeSwitch,
+        changedKeys: Object.keys({ ...parsed, ...afterFirstTurn })
+            .filter((key) => JSON.stringify(parsed[key]) !== JSON.stringify(afterFirstTurn[key])) });
     await frame.getByRole('button', { name: '切到 Magpie 直连', exact: true }).click();
     await frame.locator('#route-state[data-state="direct"]').waitFor({ timeout: 60_000 });
+    assert.deepEqual(await snapshot(config), beforeSwitch, 'Direct switch rewrote the fixed Codex configuration');
     if (login) {
         await session.close();
         session = startCodex(tools, localNetwork, work, login);
@@ -339,7 +360,7 @@ try {
         assert.ok(directUsage.slice(firstUsage.length).some(({ endpoint }) => endpoint === '/backend-api/codex/responses'));
     }
     assert.deepEqual(await proxyLedger(threadId), ledger, 'Direct request unexpectedly reached Bili');
-    assert.deepEqual(await snapshot(config), adopted, 'Direct switch rewrote the fixed Codex configuration');
+    requireFixedEntry(await parsedConfig());
     assert.deepEqual(await snapshot(join(codexHome, 'auth.json')), beforeAuth);
     await until('visible direct acknowledgement', async () => /已收到.*直连/.test(await observed.innerText()));
     await screenshot('04-direct-request-forwarded');

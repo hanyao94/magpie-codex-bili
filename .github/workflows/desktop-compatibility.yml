@@ -9,7 +9,35 @@ permissions:
   contents: read
 
 jobs:
+  distribution:
+    name: Freeze npm package
+    runs-on: ubuntu-latest
+    outputs:
+      filename: ${{ steps.pack.outputs.filename }}
+      sha512: ${{ steps.pack.outputs.sha512 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/frozen-package"
+          filename=$(npm pack --silent --pack-destination "$RUNNER_TEMP/frozen-package")
+          digest=$(sha512sum "$RUNNER_TEMP/frozen-package/$filename" | cut -d' ' -f1)
+          echo "filename=$filename" >> "$GITHUB_OUTPUT"
+          echo "sha512=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-npm-package
+          path: ${{ runner.temp }}/frozen-package/*.tgz
+          if-no-files-found: error
   desktop:
+    needs: distribution
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -26,17 +54,23 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-npm-package
+          path: ${{ runner.temp }}/plugin-distribution
       - name: Run plugin tests and check the distribution
         shell: pwsh
+        env:
+          FROZEN_ARCHIVE: ${{ needs.distribution.outputs.filename }}
+          FROZEN_SHA512: ${{ needs.distribution.outputs.sha512 }}
         run: |
           bun test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $distribution = Join-Path $env:RUNNER_TEMP 'plugin-distribution'
-          New-Item -ItemType Directory -Path $distribution -Force | Out-Null
-          $packResult = npm pack --json --pack-destination $distribution
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $pack = $packResult | ConvertFrom-Json
-          $archive = Join-Path $distribution $pack.filename
+          $archive = Join-Path $distribution $env:FROZEN_ARCHIVE
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $env:FROZEN_SHA512) {
+              throw 'Frozen npm archive digest mismatch'
+          }
           tar -xzf $archive -C $distribution
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packageDirectory = Join-Path $distribution 'package'
@@ -73,6 +107,7 @@ jobs:
           if-no-files-found: ignore
 
   first-install:
+    needs: distribution
     name: First install / ${{ matrix.os }} / ${{ matrix.scenario }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -129,15 +164,23 @@ jobs:
           "FIRST_INSTALL_HOST_DIR=$releaseRoot" >> $env:GITHUB_ENV
           "FIRST_INSTALL_MAGPIE=$program" >> $env:GITHUB_ENV
           "MAGPIE_BUN=$((Get-Command bun -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
-      - name: Freeze the candidate and install isolated test drivers
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-npm-package
+          path: ${{ runner.temp }}/first-install-distribution
+      - name: Verify the shared archive and install isolated test drivers
         shell: pwsh
+        env:
+          FROZEN_ARCHIVE: ${{ needs.distribution.outputs.filename }}
+          FROZEN_SHA512: ${{ needs.distribution.outputs.sha512 }}
         run: |
           $packed = Join-Path $env:RUNNER_TEMP 'first-install-distribution'
           $drivers = Join-Path $env:RUNNER_TEMP 'first-install-drivers'
-          New-Item -ItemType Directory -Path $packed,$drivers | Out-Null
-          $metadata = npm pack --json --pack-destination $packed
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $archive = Join-Path $packed ($metadata | ConvertFrom-Json).filename
+          New-Item -ItemType Directory -Path $drivers | Out-Null
+          $archive = Join-Path $packed $env:FROZEN_ARCHIVE
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $env:FROZEN_SHA512) {
+              throw 'Frozen npm archive digest mismatch'
+          }
           tar -xzf $archive -C $packed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm install --prefix $drivers --no-save --package-lock=false --registry=https://registry.npmjs.org playwright-core@1.57.0 '@openai/codex@0.174.0'
