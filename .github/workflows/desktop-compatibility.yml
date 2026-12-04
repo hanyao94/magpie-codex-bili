@@ -108,7 +108,7 @@ jobs:
 
   first-install:
     needs: distribution
-    name: First install / ${{ matrix.os }} / ${{ matrix.scenario }}
+    name: First install / ${{ matrix.os }} / ${{ matrix.scenario }}${{ matrix.surface == 'desktop' && ' / native XCUITest' || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -116,8 +116,12 @@ jobs:
       matrix:
         os: [windows-2025, macos-15]
         scenario: [default, magpie]
+        surface: [standard]
+        include:
+          - { os: macos-15, scenario: default, surface: desktop }
     env:
       FIRST_INSTALL_SCENARIO: ${{ matrix.scenario }}
+      FIRST_INSTALL_SURFACE: ${{ matrix.surface }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -185,13 +189,47 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm install --prefix $drivers --no-save --package-lock=false --registry=https://registry.npmjs.org playwright-core@1.57.0 '@openai/codex@0.174.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($IsMacOS) {
+          if ($IsMacOS -and $env:FIRST_INSTALL_SURFACE -ne 'desktop') {
               node (Join-Path $drivers 'node_modules/playwright-core/cli.js') install webkit
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "FIRST_INSTALL_TOOLS=$drivers" >> $env:GITHUB_ENV
           "FIRST_INSTALL_ARCHIVE=$archive" >> $env:GITHUB_ENV
           "MAGPIE_PROBE_PACKAGE_DIR=$(Join-Path $packed 'package')" >> $env:GITHUB_ENV
+      - name: Prepare the official macOS desktop XCUITest
+        if: matrix.surface == 'desktop'
+        shell: bash
+        run: |
+          set -euo pipefail
+          native="$RUNNER_TEMP/magpie-desktop-xctest"
+          mkdir -p "$native" "$RUNNER_TEMP/first-install-evidence"
+          { sw_vers; xcodebuild -version; stat -f 'console user %Su' /dev/console; } \
+            | tee "$RUNNER_TEMP/first-install-evidence/native-environment.txt"
+          cp checks/first-install-macos.swift "$native/"
+          printf '{}' > "$native/desktop-run.json"
+          cd "$native"
+          if ! ruby -r xcodeproj -e 'exit Xcodeproj::VERSION == "1.27.0" ? 0 : 1'; then
+            gem install --user-install --no-document xcodeproj --version 1.27.0
+          fi
+          ruby <<'RUBY'
+          gem 'xcodeproj', '1.27.0'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.new('OfficialDesktop.xcodeproj')
+          target = project.new_target(:ui_test_bundle, 'OfficialDesktopUITests', :osx, '14.0', nil, :swift)
+          target.source_build_phase.add_file_reference(project.main_group.new_file('first-install-macos.swift'))
+          target.resources_build_phase.add_file_reference(project.main_group.new_file('desktop-run.json'))
+          target.build_configurations.each do |config|
+            config.build_settings.merge!('GENERATE_INFOPLIST_FILE' => 'YES', 'SWIFT_VERSION' => '5.0',
+              'CODE_SIGN_STYLE' => 'Manual', 'CODE_SIGN_IDENTITY' => '-',
+              'PRODUCT_BUNDLE_IDENTIFIER' => 'org.magpie.firstinstall.uitests')
+          end
+          project.save
+          scheme = Xcodeproj::XCScheme.new
+          scheme.add_build_target(target, false)
+          scheme.add_test_target(target)
+          scheme.save_as(project.path, 'OfficialDesktop')
+          RUBY
+          echo "FIRST_INSTALL_XCTEST=$native" >> "$GITHUB_ENV"
       - name: Click the official plugin page and observe both forwarding paths
         env:
           FIRST_INSTALL_HOSTED: ${{ runner.environment }}
@@ -199,6 +237,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: first-install-${{ matrix.os }}-${{ matrix.scenario }}
+          name: first-install-${{ matrix.os }}-${{ matrix.scenario }}${{ matrix.surface == 'desktop' && '-native' || '' }}
           path: ${{ runner.temp }}/first-install-evidence/
           if-no-files-found: ignore
