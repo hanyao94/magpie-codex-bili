@@ -65,11 +65,10 @@ const key = randomBytes(24).toString('hex');
 const env = { ...process.env, CODEX_HOME: codexHome, XDG_CONFIG_HOME: join(work, 'config'),
     XDG_DATA_HOME: join(work, 'data'), XDG_STATE_HOME: join(work, 'state'),
     MAGPIE_CODEX_BILI_DIR: join(work, 'plugin-state'), MAGPIE_WEB_KEY: key,
-    BILI_CONFIG_FILE: join(work, 'config', 'billion-context', 'config.json'),
     BILI_SESSIONS_DIR: join(work, 'data', 'billion-context', 'sessions'),
     BILI_ADVISORY_CHECK: '0', ACP_AUTO_RESTART_ON_UPDATE: '0', NO_PROXY: '127.0.0.1,localhost' };
 for (const name of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'CHATGPT_BASE_URL',
-    'CODEX_ACCESS_TOKEN', 'ACP_HOST', 'ACP_PORT', 'PORT']) {
+    'CODEX_ACCESS_TOKEN', 'BILI_CONFIG_FILE', 'ACP_HOST', 'ACP_PORT', 'PORT']) {
     delete env[name];
 }
 await mkdir(evidence, { recursive: true });
@@ -167,12 +166,12 @@ try {
     } else {
         login = await syntheticChatgptLogin(join(codexHome, 'auth.json'));
     }
-    const before = await snapshot(config);
+    const startingConfig = await snapshot(config);
     const beforeAuth = await snapshot(join(codexHome, 'auth.json'));
     const version = await cli('--version');
     assert.match(version.stdout + version.stderr, /\b0\.1\.5538\b/);
     await cli('update', 'auto', 'off');
-    await record('clean-profile', { ports, config: before, magpieVersion: '0.1.5538' });
+    await record('clean-profile', { ports, config: startingConfig, magpieVersion: '0.1.5538' });
     upstream = await modelFixture();
     await cli('provider', 'add', 'FirstInstall', 'id=' + providerId, 'responses=' + upstream.origin + '/v1',
         'key=' + fixtureKey, 'models=' + upstreamModel);
@@ -180,6 +179,19 @@ try {
     const manifest = JSON.parse(await readFile(join(unpacked, 'package.json'), 'utf8'));
     registry = await packageRegistry(archive, manifest);
     await cli('plugin', 'registry', registry.origin);
+    // Adding a provider can make stock Magpie fill its own supplier table. Capture those
+    // edits before the plugin is installed and verify the user's existing settings.
+    const before = await snapshot(config);
+    if (scenario === 'magpie') {
+        const hostConfig = await readFile(config, 'utf8');
+        for (const line of preserved) {
+            assert.ok(hostConfig.includes(line), 'Host setup lost a user preference');
+        }
+        assert.ok(!hostConfig.includes(fixed), 'Plugin routing appeared before installation');
+    } else {
+        assert.deepEqual(before, { exists: false });
+    }
+    await record('official-provider-configured-before-plugin', { config: before });
     await cli('plugin', 'add', 'npm:' + manifest.name + '@' + manifest.version);
     assert.ok(registry.hits.manifest > 0 && registry.hits.archive > 0);
     const installedDir = join(hostDir, 'data', 'plugins', 'node_modules', manifest.name);
@@ -206,7 +218,11 @@ try {
         assert.equal(await occupied(debugPort), false);
         env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=' + debugPort;
     }
-    host = spawn(exe, windows ? ['app'] : ['web', '--no-open'], { env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] });
+    const localNetwork = { ...env, HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1',
+        ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost' };
+    host = spawn(exe, windows ? ['app'] : ['web', '--no-open'], {
+        env: localNetwork, cwd: work, stdio: ['ignore', 'pipe', 'pipe'],
+    });
     for (const stream of [host.stdout, host.stderr]) {
         stream.on('data', (chunk) => {
             hostDiagnostics = (hostDiagnostics + chunk).slice(-4000);
@@ -232,6 +248,10 @@ try {
         page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
         await page.goto('http://127.0.0.1:3430/?k=' + key, { waitUntil: 'domcontentloaded' });
     }
+    const releaseNotes = page.locator('#modal .whatsnew');
+    await page.addLocatorHandler(releaseNotes, async () => {
+        await releaseNotes.getByRole('button', { name: /^(Close|关闭|關閉)$/ }).click();
+    });
     const menu = page.locator('button[data-plugin-page]').filter({ hasText: 'Codex 上下文压缩' });
     await menu.waitFor({ state: 'attached', timeout: 90_000 });
     await menu.click({ timeout: 20_000 });
@@ -277,9 +297,7 @@ try {
     const provider = login ? 'openai' : 'magpie';
     // ChatGPT's discovery requests also stay on loopback. Model traffic must use the unoverridden
     // fixed openai_base_url read from the plugin's config.toml; both PIDs have to prove that below.
-    const callerEnv = { ...env, HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1',
-        ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost' };
-    session = startCodex(tools, callerEnv, work, login);
+    session = startCodex(tools, localNetwork, work, login);
     const firstPid = session.pid;
     const threadId = await session.start({ provider, login });
     const first = await session.turn(threadId, 'Reply with ' + upstream.marker, upstream.marker);
@@ -306,7 +324,7 @@ try {
     await frame.locator('#route-state[data-state="direct"]').waitFor({ timeout: 60_000 });
     if (login) {
         await session.close();
-        session = startCodex(tools, callerEnv, work, login);
+        session = startCodex(tools, localNetwork, work, login);
         assert.notEqual(session.pid, firstPid);
         const resumed = await session.start({ provider, login, resumeId: threadId });
         assert.equal(resumed, threadId);
