@@ -104,10 +104,19 @@ final class MagpieDesktopUITests: XCTestCase {
     private func exercise(_ app: XCUIApplication, _ run: DesktopRun) async throws {
         try waitFor("official Magpie window") { app.windows.firstMatch.exists }
         try await capture(app, "00-official-window", run)
+        let window = app.windows.firstMatch
+        let fullscreen = window.buttons["_XCUI:FullScreenWindow"]
+        if window.frame.width < 820 && fullscreen.exists && fullscreen.isHittable {
+            let initialWidth = window.frame.width
+            fullscreen.click()
+            try waitFor("expanded desktop window", seconds: 12) { window.frame.width > initialWidth }
+        }
         let menu = button("Codex 上下文压缩", in: app)
         let sidebarNames = ["Show sidebar", "显示侧边栏", "顯示側邊欄"]
         let sidebar = app.checkBoxes.matching(NSPredicate(format: "label IN %@ OR title IN %@",
             sidebarNames, sidebarNames)).firstMatch
+        let navigation = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ OR title == %@", "Main navigation", "Main navigation")).firstMatch
         var openedSidebar = false
         try waitFor("official Magpie plugin sidebar button") {
             for title in ["Close", "关闭", "關閉"] {
@@ -118,13 +127,19 @@ final class MagpieDesktopUITests: XCTestCase {
                     return false
                 }
             }
+            if menu.exists && menu.isEnabled && menu.isHittable {
+                return true
+            }
             if !openedSidebar && sidebar.exists && sidebar.isHittable {
-                // At the stock narrow window size, the horizontal bar clips later plugins.
-                sidebar.click()
+                app.typeKey("s", modifierFlags: [.control, .command])
                 openedSidebar = true
                 return false
             }
-            return menu.exists && menu.isEnabled && menu.isHittable
+            if navigation.exists && menu.exists && menu.frame.midX > navigation.frame.maxX {
+                let center = navigation.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                center.scroll(byDeltaX: -240, deltaY: 0)
+            }
+            return false
         }
         try await capture(app, "00-official-menu", run)
         menu.click()
