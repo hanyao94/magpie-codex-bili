@@ -13,7 +13,7 @@ const label = 'org.magpie.codex-bili-route';
 const entry = fileURLToPath(new URL('./route-daemon.mjs', import.meta.url));
 const escapeXml = (value) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const environmentKeys = ['CODEX_HOME', 'MAGPIE_CODEX_BILI_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
-    'MAGPIE_HOME', 'BILI_CONFIG_FILE', 'BILI_SESSIONS_DIR', 'ACP_LOG_FILE'];
+    'MAGPIE_HOME', 'BILI_CONFIG_FILE', 'BILI_SESSIONS_DIR', 'ACP_LOG_FILE', 'ACP_HOST', 'ACP_PORT', 'PORT'];
 
 export async function setRouteLogin(enabled, { platform = process.platform, home = homedir(),
     invoke = run, env = process.env } = {}) {

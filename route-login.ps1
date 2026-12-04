@@ -35,7 +35,7 @@ function Get-RouteRuntime([string]$Installed) {
 if ($Mode -eq 'Run') {
     $saved = Get-Content -LiteralPath $EnvironmentFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $allowed = @('CODEX_HOME', 'MAGPIE_CODEX_BILI_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
-        'XDG_STATE_HOME', 'MAGPIE_HOME', 'BILI_CONFIG_FILE', 'BILI_SESSIONS_DIR', 'ACP_LOG_FILE')
+        'XDG_STATE_HOME', 'MAGPIE_HOME', 'BILI_CONFIG_FILE', 'BILI_SESSIONS_DIR', 'ACP_LOG_FILE', 'ACP_HOST', 'ACP_PORT', 'PORT')
     foreach ($key in $allowed) {
         $property = $saved.PSObject.Properties[$key]
         if ($property) {

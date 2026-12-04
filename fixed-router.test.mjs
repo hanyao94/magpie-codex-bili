@@ -238,7 +238,7 @@ test('owner challenge and command are bound to the listening instance and instal
     const f = await fixture(t);
     const port = f.owner.server.address().port;
     const identity = await identifyOwner(port, secret);
-    assert.equal(identity?.version, '0.1.25');
+    assert.equal(identity?.version, '0.1.26');
     assert.equal(await identifyOwner(port, Buffer.alloc(32)), null);
     await notifyOwner(port, secret, identity.instance, 'options', { action: 'synthetic' });
     assert.deepEqual(f.accept, [{ action: 'synthetic' }]);

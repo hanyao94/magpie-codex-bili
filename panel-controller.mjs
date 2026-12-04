@@ -19,7 +19,7 @@ export function panelErrorStatus(code) {
     }
     if (['threshold_busy', 'threshold_conflict', 'threshold_config_unsupported', 'fixed_routes_required',
         'switch_in_progress', 'route_conflict', 'migration_backup_missing', 'fixed_port_unavailable',
-        'gateway_generation_changed'].includes(code) || code.startsWith('checkpoint_')) {
+        'gateway_generation_changed', 'proxy_port_occupied', 'proxy_address_mismatch'].includes(code) || code.startsWith('checkpoint_')) {
         return 409;
     }
     return 503;
@@ -28,59 +28,67 @@ export function panelErrorStatus(code) {
 export function createPanelController({
     env = process.env, platform = process.platform, home, fetcher = globalThis.fetch, pageSecret,
     bili = createBiliClient(fetcher, undefined, { env, platform, home }), fixedRouter,
-    fixedPrefix = FIXED_PREFIX, health = () => checkRouteHealth(fetcher), setLogin,
+    fixedPrefix = FIXED_PREFIX, health = () => checkRouteHealth(fetcher), setLogin, prepareProxy,
 }) {
     const routeConfig = createRouteConfig({ env, platform, home, fetcher, fixedPrefix });
     const legacy = createGatewaySwitch({ fetcher, bili, pageSecret, env, platform, home });
     const fixed = () => typeof fixedRouter === 'function' ? fixedRouter() : fixedRouter;
-    const isFixed = (routes) => routes?.length === 2 && routes.every(({ mode }) => mode === 'fixed');
+    const isFixed = (routes) => Boolean(routes?.length) && routes.every(({ mode }) => mode === 'fixed');
     let switching;
     let saving = false;
 
     async function status() {
-        const [route, live] = await Promise.all([
-            routeConfig.status().then((routes) => ({ routes }))
-                .catch((error) => ({ error: error instanceof RouteError ? error.code : 'helper_unavailable' })),
+        const [configuration, live] = await Promise.all([
+            routeConfig.inspect().catch((error) => ({ error })),
             health(),
         ]);
-        const { routes } = route;
-        let gateway;
-        let gatewayError;
-        if (isFixed(routes)) {
-            const router = fixed();
-            if (router) {
-                gateway = router.state.status();
-            } else {
-                gatewayError = 'fixed_port_unavailable';
-            }
+        const { routes, missing, error } = configuration;
+        const current = isFixed(routes);
+        const router = fixed();
+        const value = { health: live };
+        if (error) {
+            value.error = error instanceof RouteError ? error.code : 'helper_unavailable';
         } else {
+            value.routes = routes;
+        }
+        if (current) {
+            if (router) {
+                value.gateway = router.state.status();
+            } else {
+                value.gatewayError = 'fixed_port_unavailable';
+            }
+        } else if (fixedRouter === undefined || routes?.every(({ mode }) => mode === 'direct')) {
             try {
-                gateway = await legacy.get();
-            } catch (error) {
-                gatewayError = error.code;
+                value.gateway = await legacy.get();
+            } catch (cause) {
+                value.gatewayError = cause.code;
             }
         }
-        const value = { ...route, ...(gateway ? { gateway } : { gatewayError }), health: live };
         if (fixedRouter !== undefined) {
-            const current = isFixed(routes);
-            const ready = Boolean(fixed());
-            const canAdopt = Boolean(routes && !current && ready && live.magpie);
-            let migrationState = 'unavailable';
-            if (route.error === 'route_conflict') {
-                migrationState = 'conflict';
-            } else if (current) {
-                migrationState = 'fixed';
-            } else if (canAdopt) {
-                migrationState = 'available';
+            const canEnable = Boolean(routes && router && live.magpie);
+            let state = current ? 'fixed' : 'unavailable';
+            if (value.error === 'route_conflict') {
+                state = 'conflict';
+            } else if (!current && canEnable) {
+                state = 'available';
             }
-            value.migration = { state: migrationState, canAdopt, canRollback: current && await routeConfig.canRollback() };
-            if (route.error) {
-                value.migration.reason = route.error;
-            } else if (!ready) {
+            value.migration = {
+                state, canEnable, canAdopt: canEnable && !current,
+                canRollback: current && await routeConfig.canRollback(), missing: missing ?? [],
+            };
+            if (router) {
+                value.migration.generation = router.state.status().generation;
+            }
+            if (error) {
+                value.migration.reason = error.reason ?? value.error;
+                if (error.field) {
+                    value.migration.field = error.field;
+                }
+            } else if (!router) {
                 value.migration.reason = 'fixed_port_unavailable';
             } else if (!live.magpie) {
                 value.migration.reason = 'magpie_unavailable';
-            } else if (canAdopt && gatewayError === 'gateway_unsupported') {
+            } else if (!current && value.gatewayError === 'gateway_unsupported') {
                 value.migration.reason = 'fixed_entry_available';
                 delete value.gatewayError;
             }
@@ -89,41 +97,68 @@ export function createPanelController({
     }
 
     async function change(mode, generation) {
-        const routes = await routeConfig.status();
+        const configuration = await routeConfig.inspect();
+        const { routes, revision } = configuration;
+        const current = isFixed(routes);
         const router = fixed();
-        if (mode === 'adopt' || mode === 'rollback') {
-            if (mode === 'adopt' && !router) {
-                throw new RouteError('fixed_port_unavailable');
-            }
-            if (mode === 'adopt' && !(await health()).magpie) {
-                throw new RouteError('chain_unavailable');
-            }
+
+        if (mode === 'rollback') {
             if (generation !== undefined && router && generation !== router.state.status().generation) {
                 throw new RouteError('gateway_generation_changed');
             }
-            if (mode === 'adopt' && setLogin) {
-                await setLogin(true);
-            }
-            let result;
-            try {
-                if (mode === 'adopt') {
-                    const compressed = routes.every(({ mode: entry }) => entry === 'connected');
-                    result = await router.state.adopt(compressed, () => routeConfig.switch('adopt'));
-                } else {
-                    result = await routeConfig.rollback();
-                }
-            } catch (error) {
-                if (mode === 'adopt' && !isFixed(routes) && setLogin) {
-                    await setLogin(false);
-                }
-                throw error;
-            }
-            if (mode === 'rollback' && setLogin) {
+            const result = await routeConfig.rollback();
+            if (setLogin) {
                 await setLogin(false);
             }
             return { ...result, routes: await routeConfig.status() };
         }
-        if (isFixed(routes)) {
+        if (mode === 'adopt' || (mode === 'compression' && fixedRouter !== undefined)) {
+            if (!router) {
+                throw new RouteError('fixed_port_unavailable');
+            }
+            if (generation !== undefined && generation !== router.state.status().generation) {
+                throw new RouteError('gateway_generation_changed');
+            }
+            if (!(await health()).magpie) {
+                throw new RouteError('magpie_unavailable');
+            }
+            if (mode === 'compression') {
+                if (prepareProxy) {
+                    await prepareProxy();
+                }
+                const ready = await health();
+                if (!ready.billionContext || !ready.fullPath) {
+                    throw new RouteError('chain_unavailable');
+                }
+            }
+
+            let registered = false;
+            const attach = async () => {
+                // Verify the revision captured before service startup, even when it was already fixed.
+                if ((await routeConfig.inspect()).revision !== revision) {
+                    throw new RouteError('route_conflict');
+                }
+                if (!current && setLogin) {
+                    await setLogin(true);
+                    registered = true;
+                }
+                return routeConfig.switch('adopt', { expectedRevision: revision, magpieVerified: true });
+            };
+            try {
+                if (mode === 'compression') {
+                    return await router.state.connect(generation, attach);
+                }
+                const compressed = routes.every(({ mode: entry }) => entry === 'connected');
+                const result = await router.state.adopt(compressed, attach);
+                return { ...result, routes: await routeConfig.status() };
+            } catch (error) {
+                if (registered) {
+                    await setLogin(false);
+                }
+                throw error;
+            }
+        }
+        if (current) {
             if (!router) {
                 throw new RouteError('fixed_port_unavailable');
             }

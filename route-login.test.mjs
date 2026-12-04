@@ -16,7 +16,8 @@ const run = promisify(execFile);
 test('login registration scopes the environment and macOS uses an upgrade-aware per-user LaunchAgent', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'codex-router-login-'));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const env = { CODEX_HOME: root, LOCALAPPDATA: root, TEST_UNKNOWN_PRIVATE_VALUE: 'fixture-only' };
+    const env = { CODEX_HOME: root, LOCALAPPDATA: root, ACP_HOST: '127.0.0.1', ACP_PORT: '19008', PORT: '19009',
+        TEST_UNKNOWN_PRIVATE_VALUE: 'fixture-only' };
     let invoked;
     await setRouteLogin('start', { platform: 'win32', env, home: root, invoke: async (shell, args) => {
         invoked = { shell, args };
@@ -24,7 +25,7 @@ test('login registration scopes the environment and macOS uses an upgrade-aware 
     const args = invoked.args;
     assert.equal(args[args.indexOf('-Mode') + 1], 'Start');
     const saved = JSON.parse(await readFile(args[args.indexOf('-EnvironmentFile') + 1], 'utf8'));
-    assert.deepEqual(saved, { CODEX_HOME: root });
+    assert.deepEqual(saved, { CODEX_HOME: root, ACP_HOST: '127.0.0.1', ACP_PORT: '19008', PORT: '19009' });
 
     await setRouteLogin(true, { platform: 'darwin', home: root, env });
     const file = join(root, 'Library', 'LaunchAgents', 'org.magpie.codex-bili-route.plist');
@@ -32,6 +33,7 @@ test('login registration scopes the environment and macOS uses an upgrade-aware 
     assert.match(plist, /<key>RunAtLoad<\/key><true\/>/);
     assert.match(plist, /route-login\.sh/);
     assert.doesNotMatch(plist, /fixture-only/);
+    assert.match(plist, /<key>ACP_PORT<\/key><string>19008<\/string>/);
     await setRouteLogin(false, { platform: 'darwin', home: root, env });
     await assert.rejects(readFile(file), { code: 'ENOENT' });
 });
@@ -103,7 +105,7 @@ test('the real Windows scheduler starts and upgrades a uniquely named current-us
     await execute('Start');
     current = await readReady();
     const first = await identifyOwner(current.panel, key);
-    assert.equal(first?.version, '0.1.25');
+    assert.equal(first?.version, '0.1.26');
     const firstInfo = await info();
     assert.equal(firstInfo.triggers, 0);
     assert.match(firstInfo.level, /Limited|LeastPrivilege/);

@@ -131,7 +131,7 @@
                 </li>
             </template>
         </section>
-        <section class="panel" aria-labelledby="route-label">
+        <section id="route-panel" class="panel" aria-labelledby="route-label">
             <div class="section-heading">
                 <h2 id="route-label">当前线路</h2>
                 <p id="route-state" class="route-state" data-state="pending" role="status">读取中</p>
@@ -151,9 +151,8 @@
                 </div>
             </dl>
             <div class="actions">
-                <button id="adopt" type="button" class="button primary" hidden disabled>接入固定入口</button>
                 <button id="connect" type="button" class="button primary" disabled>启用上下文压缩</button>
-                <button id="disconnect" type="button" class="button secondary" disabled>切到 Magpie 直连</button>
+                <button id="disconnect" type="button" class="button secondary" hidden disabled>切到 Magpie 直连</button>
             </div>
             <p class="hint" id="route-guidance">切换从下一轮生效。正在输出或调用工具的轮次会沿用已选线路。</p>
             <p class="hint" id="route-observed" hidden></p>

@@ -10,13 +10,11 @@ Windows 和 macOS 的 Magpie 桌面插件，支持按聊天查看折叠次数和
 magpie plugin add npm:codex-bili-magpie-route
 ```
 
-1. 使用官方 Magpie 0.1.5538 时，在侧栏打开 **Codex 上下文压缩**，点击 **接入固定入口**。插件先核对本机 Magpie、插件监听器和两处已识别的 Codex 地址，再备份原配置并一次写入下表的固定入口。已有旧版网关控制接口的安装也可继续使用原线路。
-2. 如需从本地文件夹安装，在 Magpie 的插件设置中选中包含 `package.json` 的项目根目录，也可以运行 `magpie plugin add "<插件目录的绝对路径>"`。在 Windows 上，登记本地目录前先进入该目录运行 `bun install --ignore-scripts`，将固定版本的 `billion-context` 安装到插件自己的 `node_modules`。
-3. 首次接入后重新打开 Codex 进程或重新载入桌面会话。发送一条消息后，从面板查看当前模式和实际转发记录。已打开的旧连接继续使用加载时的地址。后续切换可直接在同一个聊天进行。
+1. 在 Magpie 侧栏打开 **Codex 上下文压缩**，点击 **启用上下文压缩**。打开页面只检查状态。点击后，插件复用或启动随包安装的 `billion-context@0.1.218`，检查它能否经本机 Magpie 转发，并核对、备份和写入当前 Codex 所需的地址。
+2. 如果 Codex 在接入前已经打开，完整退出并重新打开一次，然后发送一条消息。面板会分别显示已保存的压缩模式和本代实际收到的模型请求。之后可以在同一聊天中切换 **启用上下文压缩** 和 **切到 Magpie 直连**。
+3. 从本地目录安装时，在插件设置中选择含 `package.json` 的目录，或运行 `magpie plugin add "<插件目录的绝对路径>"`。Windows 本地目录安装先在该目录运行 `bun install --ignore-scripts`，准备插件自己的固定版本依赖。
 
-Windows 安装后，桌面面板服务就绪时会立即登记并运行当前用户的登录任务。任务用 Magpie 的 Bun 启动插件依赖的 `billion-context@0.1.218`，保留该用户已有的代理配置、账本和日志目录。端口 `127.0.0.1:8787` 由其他服务监听时，任务等端口释放后再启动代理。代理意外退出后，任务会重试。首次启动期间，打开的面板会继续刷新连接状态。
-
-在 Magpie 桌面设置中启用开机启动，让 Magpie 网关随 Windows 用户登录恢复。任务计划程序里可查看 `CodexBiliMagpieRoute-8787-<当前用户 SID>`。恢复任务的运行记录在 `%LOCALAPPDATA%\CodexBiliMagpieRoute\proxy-recovery\proxy-recovery.log`。macOS 继续使用已有的共享代理。
+在 Magpie 桌面设置中启用开机启动，可以让 Magpie 网关随用户登录恢复。首次接入后，Windows 当前用户登录任务和 macOS LaunchAgent 会启动本插件的固定入口。已保存压缩模式且配置仍指向该入口时，插件会检查并按需恢复 8787 的代理。面板提示端口占用时，检查占用 `127.0.0.1:8787` 的服务，释放端口或恢复原有的 billion-context 后再点击启用。已有健康共享代理可直接复用。
 
 Magpie 更新时通常会保留本地插件的目录登记。保持原路径及 Magpie 用户配置即可继续使用。如果移动了目录，移除旧登记后选择新目录。
 
@@ -35,7 +33,11 @@ Magpie 在原生沙盒中打开随包提供的静态页面。即使 3488 服务�
 | 顶层 `openai_base_url` | `http://127.0.0.1:3489/magpie/backend-api/codex` | `http://127.0.0.1:3425/backend-api/codex` |
 | `[model_providers.magpie]` 下的 `base_url` | `http://127.0.0.1:3489/magpie/v1` | `http://127.0.0.1:3425/v1` |
 
-旧版以 `http://127.0.0.1:8787/bili/` 加上原 Magpie 地址的两处配置也可迁移。首次从这两处旧代理地址接入时，插件核对压缩链并保留已启用的压缩模式。遇到未知地址、缺少必要字段或端口被其他程序占用，面板会保留原配置。若在 Magpie 选项中明确配置其他面板端口，该端口共享同一服务的控制状态，3488 和 3489 仍须可用。
+通过 ChatGPT 登录、使用默认供应商时，插件只需顶层 `openai_base_url`。没有 `config.toml` 就创建只含这一项的文件。存在 `[model_providers.magpie]` 时，同时处理其 `base_url`。已经由 Magpie 管理 ChatGPT 登录且供应商表完整的用户可直接点击启用。插件保留模型、登录选项、模型目录、认证配置、请求头和能力声明。周额度耗尽或重置、接管状态和 Codex app-server 的重读由 Magpie 与 Codex 管理，接入操作本身不会触发账号切换或重启。
+
+明确选用 `model_provider = "magpie"` 但缺整张表时，插件只在已确认本机官方网关且能确定认证方式时补入官方本地定义。已有 Codex 凭据、要求 ChatGPT 登录或使用无法确认的凭据库时，请在 Magpie 的 **智能体 → Codex** 按当前登录方式重新连接，让 Magpie 生成适合当前账号的供应商表，再回到插件点击启用。明确要求 `forced_login_method = "api"` 的配置会继续使用 API 登录。插件不会读取 `auth.json` 的内容。
+
+若配置含自定义地址、活动第三方供应商、专用 profile 或 TOML 语法错误，面板会指出需要检查的配置键或文件名，并保留原件。在 Magpie 中按期望的模型、登录方式和适用范围配置好，或修复对应的 TOML 后，再刷新重试。旧版 `http://127.0.0.1:8787/bili/` 加原 Magpie 地址和 0.1.25 已接入的固定入口都支持。明确配置其他面板端口时，该端口共享同一控制状态，3488 和 3489 仍须可用。
 
 插件优先使用 `CODEX_HOME` 指定的目录内的 `config.toml`，未设置时使用当前用户主目录下的 `.codex/config.toml`。
 
@@ -44,7 +46,7 @@ Magpie 在原生沙盒中打开随包提供的静态页面。即使 3488 服务�
 | Windows | `%LOCALAPPDATA%\CodexBiliMagpieRoute`，未设置时使用 `%USERPROFILE%\AppData\Local\CodexBiliMagpieRoute` |
 | macOS | `~/Library/Application Support/CodexBiliMagpieRoute` |
 
-接入时，插件将原配置的完整字节保存到 `backups`，将写入前后的 SHA-256 与备份文件名保存到 `backups/fixed-entry.json`。面板签名密钥存放在同一应用目录。持久化模式、按轮选择和续聊检查点保存在 `gateway` 子目录。隔离验证时可设置 `MAGPIE_CODEX_BILI_DIR` 指向单独的状态目录，此时签名密钥保存在其父目录。
+接入已有文件时，插件将原始字节保存到 `backups`，并在 `backups/fixed-entry.json` 记录是否原本存在、写入前后的 SHA-256 和备份文件名。首次创建文件时只登记原本不存在和新文件的摘要。重复启用同一配置会复用已有备份。面板签名密钥存放在同一应用目录。持久化模式、按轮选择和续聊检查点保存在 `gateway` 子目录。隔离验证时可设置 `MAGPIE_CODEX_BILI_DIR` 指向单独的状态目录，此时签名密钥保存在其父目录。
 
 旧聊天需要从账本恢复时，面板以只读方式打开会话目录下的 `index.db`。它优先使用与 Bili 共享的 `BILI_SESSIONS_DIR`，其次使用当前 Bili 实例的 `sessions.dir`。面板会核对实例返回的配置与本机配置文件，该文件须位于 `$XDG_CONFIG_HOME/billion-context`（默认 `~/.config/billion-context`）或由 `BILI_CONFIG_FILE` 明确指定。均未指定会话目录时使用 `$XDG_DATA_HOME/billion-context/sessions`（默认 `~/.local/share/billion-context/sessions`）。自定义会话目录须使用本机绝对路径。配置无法核对时，面板继续使用已有的可验证导出或缓存检查点。
 
@@ -68,20 +70,20 @@ Magpie 在原生沙盒中打开随包提供的静态页面。即使 3488 服务�
 
 ## 恢复和移除
 
-1. 在插件页点击 **切到 Magpie 直连**，读回模式后展开 **查看线路地址**，点击 **恢复接入前的地址**。插件核对当前配置和备份摘要后原子恢复，并解除固定入口的登录启动。若接入后另外编辑过配置，请先对照备份核对两处地址。
+1. 在插件页点击 **切到 Magpie 直连**，读回模式后展开 **查看线路地址**，点击 **恢复接入前的地址**。插件核对当前配置和备份摘要，恢复原始字节，并解除固定入口的登录启动。若原本没有配置文件，只移除与接入时内容完全相同的文件。接入后编辑过文件时，插件会保留你的改动；请对照备份核对当前地址。
 2. 重新打开 Codex 并确认原地址可用，在 Magpie 的插件设置中移除插件，或执行 `magpie plugin rm codex-bili-magpie-route`。本地安装的标识可用 `magpie plugin list` 查看。
-3. Windows 上若要关闭插件登记的代理恢复任务，在当前用户的 PowerShell 中执行以下命令。
+3. 从旧版升级的 Windows 用户如果曾登记独立的 8787 代理恢复任务，可以在当前用户的 PowerShell 中移除旧任务。
 
 ```powershell
 $runner = Join-Path $env:LOCALAPPDATA 'CodexBiliMagpieRoute\proxy-recovery\proxy-windows.ps1'
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -Mode Remove
 ```
 
-从旧版地址回退时，先核对当前配置仍是本次迁移写入的版本，再按备份恢复两处配置。即将移除压缩代理时，先读回网关模式并确认直连已生效。
+移除压缩代理前，先切到直连并发送一条消息，在面板核对实际转发。
 
 ## 隔离验证
 
-在插件项目目录运行 `bun test`。测试覆盖明细和汇总共用计入口径、原始 ID 去重、主账本归属冲突、零值与可选字段覆盖、CLI 与未列出账本排除、有界索引与归档，以及统计恢复、线路、鉴权、阈值和 Windows 代理恢复行为。
+在插件项目目录运行 `bun test`。首装回归覆盖空目录、局部配置、已登录或接管状态、并发编辑、幂等启用、代理启动及失败重试、摘要回退和已有安装。其余测试覆盖明细和汇总共用计入口径、原始 ID 去重、主账本归属冲突、零值与可选字段覆盖、CLI 与未列出账本排除、有界索引与归档，以及统计恢复、线路、鉴权、阈值和 Windows 代理恢复行为。
 
 运行 `npm pack --pack-destination <临时目录>`，解包后将 `MAGPIE_PROBE_PACKAGE_DIR` 指向其中的 `package` 目录。`Desktop compatibility` 工作流在 Windows 上使用 Edge 沙盒，在 macOS 上使用 AppKit 承载的原生 WKWebView。两边复用 `checks/desktop-probe.mjs`，使用模拟代理、临时 Codex 配置及代理日志归档，验证两条聊天逐项对账、已核实的零用量交叉转发、冲突排除、纯文本标题、排序、统计和服务恢复，以及零 POST 和 Codex 配置字节核对。
 

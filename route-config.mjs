@@ -1,130 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
+import {
+    analyzeRouteDocument, BILI_ORIGIN, editRouteDocument, FIXED_PREFIX, MAGPIE_ORIGIN, RouteError,
+} from './route-document.mjs';
 
-export const MAGPIE_ORIGIN = 'http://127.0.0.1:3425';
-export const BILI_ORIGIN = 'http://127.0.0.1:8787';
-export const FIXED_PREFIX = 'http://127.0.0.1:3489/magpie';
-const BILI_PREFIX = BILI_ORIGIN + '/bili/';
-const ROUTES = [
-    {
-        key: 'openai_base_url',
-        section: 'top-level',
-        direct: MAGPIE_ORIGIN + '/backend-api/codex',
-    },
-    {
-        key: 'base_url',
-        section: 'model_providers.magpie',
-        direct: MAGPIE_ORIGIN + '/v1',
-    },
-];
-const MAGPIE_TABLE = /^[ \t]*\[[ \t]*(?:model_providers|"model_providers"|'model_providers')[ \t]*\.[ \t]*(?:magpie|"magpie"|'magpie')[ \t]*\][ \t]*(?:#.*)?$/;
-const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+export { BILI_ORIGIN, FIXED_PREFIX, MAGPIE_ORIGIN, RouteError };
 
-export class RouteError extends Error {
-    constructor(code) {
-        super(code);
-        this.code = code;
-    }
-}
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const validDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const editsInProgress = new Set();
 
-function documentFrom(text) {
+async function missingAsNull(operation) {
     try {
-        return Bun.TOML.parse(text.replace(/^\uFEFF/, ''));
-    } catch {
-        throw new RouteError('route_conflict');
+        return await operation;
+    } catch (error) {
+        if (error.code === 'ENOENT') {
+            return null;
+        }
+        throw error;
     }
-}
-
-function effectiveRoutes(document, prefix) {
-    return ROUTES.map(({ key, section, direct }) => {
-        const table = section === 'top-level' ? document : document.model_providers?.magpie;
-        const route = table?.[key];
-        if (route === prefix + direct.slice(MAGPIE_ORIGIN.length)) {
-            return { key, section, route, mode: 'fixed' };
-        }
-        if (route === direct) {
-            return { key, section, route, mode: 'direct' };
-        }
-
-        if (route === BILI_PREFIX + direct) {
-            return { key, section, route, mode: 'connected' };
-        }
-
-        throw new RouteError('route_conflict');
-    });
-}
-
-function findEditLocations(text, routes) {
-    const locations = new Map();
-    let section = 'top-level';
-
-    for (const entry of text.matchAll(/^[^\r\n]+/gm)) {
-        const line = entry[0].replace(/^\uFEFF/, '');
-        if (/^[ \t]*\[/.test(line)) {
-            section = MAGPIE_TABLE.test(line) ? 'model_providers.magpie' : '';
-            continue;
-        }
-
-        const route = routes.find((item) => item.section === section);
-        if (!route) {
-            continue;
-        }
-
-        const key = route.key;
-        const pattern = new RegExp(
-            '^[ \\t]*(?:' + key + '|"' + key + '"|\\x27' + key + '\\x27)[ \\t]*=[ \\t]*'
-            + '(["\\x27])(https?://[^"\\x27]+)\\1[ \\t]*(?:#.*)?$'
-        );
-        const value = pattern.exec(line)?.[2];
-        if (value === undefined) {
-            continue;
-        }
-
-        if (value !== route.route || locations.has(key)) {
-            throw new RouteError('route_conflict');
-        }
-
-        locations.set(key, entry.index + entry[0].indexOf(value));
-    }
-
-    if (locations.size !== routes.length) {
-        throw new RouteError('route_conflict');
-    }
-
-    return locations;
-}
-
-function applyEdits(original, before, routes, target, prefix) {
-    const locations = findEditLocations(original, routes);
-    const edits = routes.map(({ key, route }, index) => ({
-        index: locations.get(key),
-        from: route,
-        to: target === 'fixed'
-            ? prefix + ROUTES[index].direct.slice(MAGPIE_ORIGIN.length)
-            : (target === 'connected' ? BILI_PREFIX : '') + ROUTES[index].direct,
-    }));
-
-    let next = original;
-    for (const { from, to, index } of edits.sort((left, right) => right.index - left.index)) {
-        next = next.slice(0, index) + to + next.slice(index + from.length);
-    }
-
-    const after = documentFrom(next);
-    if (effectiveRoutes(after, prefix).some(({ mode }) => mode !== target)) {
-        throw new RouteError('route_conflict');
-    }
-
-    // Validate that the original text offsets changed only the two parsed TOML settings.
-    after.openai_base_url = before.openai_base_url;
-    after.model_providers.magpie.base_url = before.model_providers.magpie.base_url;
-    if (!isDeepStrictEqual(before, after)) {
-        throw new RouteError('route_conflict');
-    }
-
-    return next;
 }
 
 export async function checkRouteHealth(fetcher, timeout = 2000) {
@@ -136,153 +32,292 @@ export async function checkRouteHealth(fetcher, timeout = 2000) {
             return false;
         }
     }
-
     const [billionContext, magpie, fullPath] = await Promise.all([
         probe(BILI_ORIGIN + '/__bili/health', (value) => value?.ok === true),
         probe(MAGPIE_ORIGIN + '/', (value) => value?.name === 'magpie'),
-        probe(BILI_PREFIX + MAGPIE_ORIGIN + '/', (value) => value?.name === 'magpie'),
+        probe(BILI_ORIGIN + '/bili/' + MAGPIE_ORIGIN + '/', (value) => value?.name === 'magpie'),
     ]);
     return { billionContext, magpie, fullPath };
 }
 
-export function createRouteConfig({ env, platform, home, fetcher, fixedPrefix = FIXED_PREFIX }) {
+function checkedReceipt(bytes) {
+    try {
+        const receipt = JSON.parse(bytes);
+        if (!validDigest(receipt.after)) {
+            throw new Error();
+        }
+        if (receipt.existed === false && receipt.before === null && receipt.file === null) {
+            return receipt;
+        }
+        // 0.1.25 recorded a filename and two hashes for every pre-existing config.
+        if ((receipt.existed === undefined || receipt.existed === true) && validDigest(receipt.before)
+            && typeof receipt.file === 'string' && /^config-before-adopt-[A-Za-z0-9-]+\.toml$/.test(receipt.file)) {
+            return receipt;
+        }
+    } catch {
+        // Invalid or missing evidence must never authorize restoration.
+    }
+    throw new RouteError('migration_backup_missing');
+}
+
+async function writeReceipt(file, bytes) {
+    const stage = file + '.' + randomUUID() + '.tmp';
+    try {
+        await writeFile(stage, bytes, { flag: 'wx', mode: 0o600 });
+        await rename(stage, file);
+    } finally {
+        await rm(stage, { force: true });
+    }
+}
+
+export function createRouteConfig({ env, platform, home, fetcher = globalThis.fetch, fixedPrefix = FIXED_PREFIX }) {
     const { configDirectory, dataDirectory } = resolvePluginDirectories({ env, platform, home });
     const configFile = join(configDirectory, 'config.toml');
+    const profileFile = join(configDirectory, 'magpie.config.toml');
     const backupDir = join(dataDirectory, 'CodexBiliMagpieRoute', 'backups');
     const receiptFile = join(backupDir, 'fixed-entry.json');
-    const digest = (value) => createHash('sha256').update(value).digest('hex');
+    let cached;
 
-    async function readConfig() {
-        const bytes = await readFile(configFile);
-        let text;
-        try {
-            text = UTF8.decode(bytes);
-        } catch {
-            throw new RouteError('route_conflict');
+    async function assertGlobalScope() {
+        if (await missingAsNull(lstat(profileFile))) {
+            throw new RouteError('route_conflict', 'route_active_profile', 'magpie.config.toml');
         }
-
-        const document = documentFrom(text);
-        return { bytes, text, document, routes: effectiveRoutes(document, fixedPrefix) };
     }
 
-    const config = {
+    async function verifyProviderAuth(before) {
+        if (!before.missing.includes('model_providers.magpie')) {
+            return;
+        }
+        // Magpie owns requires_openai_auth during account takeover and reset. Its public
+        // provider defaults apply without an account, or when Codex explicitly uses API login.
+        const { forced_login_method: login, cli_auth_credentials_store: store } = before.document;
+        const knownStore = store === undefined || ['file', 'auto', 'keyring', 'ephemeral'].includes(store);
+        if (login === 'api' && knownStore) {
+            return;
+        }
+        if (login === undefined && (store === undefined || store === 'file')) {
+            try {
+                if (await missingAsNull(lstat(join(configDirectory, 'auth.json'))) === null) {
+                    return;
+                }
+            } catch {
+                // A credential file that cannot be inspected must be left to its owner.
+            }
+        }
+        throw new RouteError('route_conflict', 'route_auth_confirmation_required',
+            'model_providers.magpie.requires_openai_auth');
+    }
+
+    async function readCurrent() {
+        const info = await missingAsNull(lstat(configFile));
+        if (!info) {
+            return null;
+        }
+        if (!info.isFile()) {
+            throw new RouteError('route_conflict', 'route_unsupported_layout', 'config.toml');
+        }
+        return readFile(configFile);
+    }
+
+    async function inspectDocument() {
+        await assertGlobalScope();
+        const bytes = await readCurrent();
+        const revision = bytes === null ? null : digest(bytes);
+        if (!cached || cached.revision !== revision) {
+            const before = analyzeRouteDocument(bytes, fixedPrefix);
+            cached = { ...before, revision, fixedBytes: editRouteDocument(before, 'fixed', fixedPrefix) };
+        }
+        await verifyProviderAuth(cached);
+        return cached;
+    }
+
+    async function withEdit(work) {
+        if (editsInProgress.has(configFile)) {
+            throw new RouteError('switch_in_progress');
+        }
+        editsInProgress.add(configFile);
+        try {
+            return await work();
+        } catch (error) {
+            if (error instanceof RouteError) {
+                throw error;
+            }
+            throw new RouteError('route_write_failed');
+        } finally {
+            editsInProgress.delete(configFile);
+        }
+    }
+
+    async function replaceChecked(before, after) {
+        const suffix = '.bili-magpie-' + randomUUID();
+        const stage = configFile + suffix + '.tmp';
+        const displaced = configFile + suffix + '.previous';
+        let moved = false;
+        let committed = false;
+        let restoreRequired = false;
+
+        try {
+            const same = (bytes) => before === null ? bytes === null : bytes?.equals(before);
+            if (!same(await readCurrent())) {
+                throw new RouteError('route_conflict');
+            }
+            if (after !== null) {
+                await mkdir(configDirectory, { recursive: true, mode: 0o700 });
+                const mode = before === null ? 0o600 : (await lstat(configFile)).mode & 0o777;
+                await writeFile(stage, after, { flag: 'wx', mode });
+            }
+            if (before !== null) {
+                // Claim the exact version being replaced. An editor can still publish a new file
+                // at the original path. The exclusive link below will preserve that new file.
+                await rename(configFile, displaced);
+                moved = true;
+                const info = await lstat(displaced);
+                if (!info.isFile() || !(await readFile(displaced)).equals(before)) {
+                    restoreRequired = true;
+                    throw new RouteError('route_conflict');
+                }
+            }
+            if (after !== null) {
+                await link(stage, configFile);
+            }
+            committed = true;
+            const result = await readCurrent();
+            if (after === null ? result !== null : !result?.equals(after)) {
+                throw new RouteError('route_conflict');
+            }
+        } catch (error) {
+            if (error.code === 'ENOENT' || error.code === 'EEXIST') {
+                throw new RouteError('route_conflict');
+            }
+            throw error;
+        } finally {
+            if (moved && !committed) {
+                try {
+                    await link(displaced, configFile);
+                    restoreRequired = false;
+                } catch (error) {
+                    if (error.code !== 'EEXIST') {
+                        restoreRequired = true;
+                    }
+                }
+            }
+            if (moved && !restoreRequired) {
+                await rm(displaced, { force: true });
+            }
+            await rm(stage, { force: true });
+        }
+    }
+
+    async function previousBytes(receipt) {
+        if (receipt.existed === false) {
+            return null;
+        }
+        const bytes = await missingAsNull(readFile(join(backupDir, receipt.file)));
+        if (bytes === null || digest(bytes) !== receipt.before) {
+            throw new RouteError('migration_backup_missing');
+        }
+        return bytes;
+    }
+
+    async function change(action, { expectedRevision, magpieVerified = false } = {}) {
+        const targets = { adopt: 'fixed', on: 'connected', off: 'direct' };
+        if (!Object.hasOwn(targets, action)) {
+            throw new RouteError('route_conflict');
+        }
+        const before = await inspectDocument();
+        if (expectedRevision !== undefined && expectedRevision !== before.revision) {
+            throw new RouteError('route_conflict');
+        }
+        const target = targets[action];
+        if (before.routes.every(({ mode }) => mode === target)) {
+            return { changed: false };
+        }
+        if (action === 'on') {
+            const { billionContext, fullPath } = await checkRouteHealth(fetcher);
+            if (!billionContext || !fullPath) {
+                throw new RouteError('chain_unavailable');
+            }
+        }
+        if (before.missing.includes('model_providers.magpie') && !magpieVerified && !(await checkRouteHealth(fetcher)).magpie) {
+            throw new RouteError('magpie_unavailable');
+        }
+        const next = action === 'adopt' ? before.fixedBytes : editRouteDocument(before, target, fixedPrefix);
+
+        const id = randomUUID();
+        const backupName = before.bytes === null ? null : 'config-before-' + action + '-' + id + '.toml';
+        const receipt = { existed: before.bytes !== null, file: backupName, before: before.revision, after: digest(next) };
+        await mkdir(backupDir, { recursive: true, mode: 0o700 });
+        const oldReceipt = action === 'adopt' ? await missingAsNull(readFile(receiptFile)) : null;
+        let receiptPublished = false;
+        let backupWritten = false;
+        try {
+            if (backupName) {
+                await writeFile(join(backupDir, backupName), before.bytes, { flag: 'wx', mode: 0o600 });
+                backupWritten = true;
+            }
+            if (action === 'adopt') {
+                await writeReceipt(receiptFile, JSON.stringify(receipt));
+                receiptPublished = true;
+            }
+            await assertGlobalScope();
+            await verifyProviderAuth(before);
+            await replaceChecked(before.bytes, next);
+        } catch (error) {
+            const current = await readCurrent().catch(() => undefined);
+            if (current !== undefined && !current?.equals(next)) {
+                if (receiptPublished && oldReceipt !== null) {
+                    await writeReceipt(receiptFile, oldReceipt);
+                } else if (receiptPublished) {
+                    await rm(receiptFile, { force: true });
+                }
+                if (backupWritten) {
+                    await rm(join(backupDir, backupName), { force: true });
+                }
+            }
+            throw error;
+        }
+        // Reparse the published bytes, including additions and active provider selection.
+        const confirmed = await inspectDocument();
+        if (confirmed.revision !== receipt.after || confirmed.routes.some(({ mode }) => mode !== target)) {
+            throw new RouteError('route_conflict');
+        }
+        return { changed: true };
+    }
+
+    return {
+        async inspect() {
+            const { routes, missing, revision } = await inspectDocument();
+            return { routes, missing, revision };
+        },
         async status() {
-            return (await readConfig()).routes;
+            return (await inspectDocument()).routes;
         },
         async canRollback() {
             try {
-                const receipt = JSON.parse(await readFile(receiptFile, 'utf8'));
-                if (!/^config-before-adopt-[A-Za-z0-9-]+\.toml$/.test(receipt.file)) {
-                    return false;
-                }
-                const [current, backup] = await Promise.all([
-                    readFile(configFile), readFile(join(backupDir, receipt.file)),
-                ]);
-                return digest(current) === receipt.after && digest(backup) === receipt.before;
+                const receipt = checkedReceipt(await readFile(receiptFile));
+                const [current] = await Promise.all([readCurrent(), previousBytes(receipt)]);
+                return current !== null && digest(current) === receipt.after;
             } catch {
                 return false;
             }
         },
         async rollback() {
-            const receipt = JSON.parse(await readFile(receiptFile, 'utf8').catch(() => {
-                throw new RouteError('migration_backup_missing');
-            }));
-            if (!/^config-before-adopt-[A-Za-z0-9-]+\.toml$/.test(receipt.file)) {
-                throw new RouteError('migration_backup_missing');
-            }
-            const { bytes } = await readConfig();
-            const previous = await readFile(join(backupDir, receipt.file));
-            if (digest(previous) !== receipt.before) {
-                throw new RouteError('migration_backup_missing');
-            }
-            if (digest(bytes) === receipt.before) {
-                return { changed: false };
-            }
-            if (digest(bytes) !== receipt.after) {
-                throw new RouteError('route_conflict');
-            }
-            const staged = configFile + '.bili-magpie-' + randomUUID() + '.tmp';
-            try {
-                await writeFile(staged, previous, { flag: 'wx', mode: (await stat(configFile)).mode & 0o777 });
-                if (!(await readFile(configFile)).equals(bytes)) {
+            return withEdit(async () => {
+                const receipt = checkedReceipt(await missingAsNull(readFile(receiptFile)));
+                const before = await previousBytes(receipt);
+                const current = await readCurrent();
+                if (current === null ? before === null : before?.equals(current)) {
+                    return { changed: false };
+                }
+                if (current === null || digest(current) !== receipt.after) {
                     throw new RouteError('route_conflict');
                 }
-                await rename(staged, configFile);
-                if (!(await readFile(configFile)).equals(previous)) {
-                    throw new RouteError('route_conflict');
-                }
-            } finally {
-                await rm(staged, { force: true });
-            }
-            return { changed: true };
+                await replaceChecked(current, before);
+                return { changed: true };
+            });
         },
-        async switch(action) {
-            const connect = action === 'on';
-            const adopt = action === 'adopt';
-            const { bytes, text, document, routes } = await readConfig();
-            const targets = { adopt: 'fixed', on: 'connected', off: 'direct' };
-            const expectedMode = targets[action];
-            if (!expectedMode) {
-                throw new RouteError('route_conflict');
-            }
-            if (connect) {
-                const { billionContext, fullPath } = await checkRouteHealth(fetcher);
-                if (!billionContext || !fullPath) {
-                    throw new RouteError('chain_unavailable');
-                }
-            }
-
-            if (!(await readFile(configFile)).equals(bytes)) {
-                throw new RouteError('route_conflict');
-            }
-
-            if (routes.every(({ mode }) => mode === expectedMode)) {
-                return { changed: false };
-            }
-
-            const next = applyEdits(text, document, routes, expectedMode, fixedPrefix);
-            const id = randomUUID();
-            const staged = configFile + '.bili-magpie-' + id + '.tmp';
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const backupName = 'config-before-' + action + '-' + timestamp + '-' + id + '.toml';
-            const backup = join(backupDir, backupName);
-            const { mode } = await stat(configFile);
-            let savedBackup = false;
-            try {
-                await writeFile(staged, next, { encoding: 'utf8', flag: 'wx', mode: mode & 0o777 });
-                await mkdir(backupDir, { recursive: true, mode: 0o700 });
-                await writeFile(backup, bytes, { flag: 'wx', mode: 0o600 });
-                savedBackup = true;
-                if (adopt) {
-                    const receipt = { file: backupName, before: digest(bytes), after: digest(next) };
-                    const stagedReceipt = receiptFile + '.' + id + '.tmp';
-                    try {
-                        await writeFile(stagedReceipt, JSON.stringify(receipt), { flag: 'wx', mode: 0o600 });
-                        await rename(stagedReceipt, receiptFile);
-                    } finally {
-                        await rm(stagedReceipt, { force: true });
-                    }
-                }
-                if (!(await readFile(configFile)).equals(bytes)) {
-                    throw new RouteError('route_conflict');
-                }
-
-                await rename(staged, configFile);
-                savedBackup = false;
-                if (!(await readFile(configFile)).equals(Buffer.from(next))) {
-                    throw new RouteError('route_conflict');
-                }
-            } catch (error) {
-                await rm(staged, { force: true }).catch(() => {});
-                if (savedBackup) {
-                    await rm(backup, { force: true }).catch(() => {});
-                }
-
-                throw error;
-            }
-
-            return { changed: true };
+        switch(action, options) {
+            return withEdit(() => change(action, options));
         },
     };
-    return config;
 }

@@ -71,3 +71,91 @@ jobs:
           name: desktop-probe-${{ matrix.os }}
           path: ${{ runner.temp }}/desktop-probe/
           if-no-files-found: ignore
+
+  first-install:
+    name: First install / ${{ matrix.os }} / ${{ matrix.scenario }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+        scenario: [default, magpie]
+    env:
+      FIRST_INSTALL_SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Download and verify the official Magpie 0.1.5538 release
+        shell: pwsh
+        run: |
+          $releaseRoot = Join-Path $env:RUNNER_TEMP 'official-magpie'
+          New-Item -ItemType Directory -Path $releaseRoot | Out-Null
+          if ($IsWindows) {
+              $asset = 'magpie-windows-amd64.exe'
+              $digest = '50337857784fefb5828779a14df4e306b32d3b48bd4887433cc5e72abbf505e9'
+          } elseif ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {
+              $asset = 'magpie-darwin-arm64.zip'
+              $digest = 'df10d34d177874184213fcc2717086ac1e26514ac0cbe3c9794821fe481c12c5'
+          } else {
+              $asset = 'magpie-darwin-amd64.zip'
+              $digest = '2e3e6cc365b9edf1a1eac7cdcc40ecd9590b11a47288aa866c8c50e7f77dc6c5'
+          }
+          $download = Join-Path $releaseRoot $asset
+          curl --fail --show-error --location --retry 3 --output $download "https://github.com/yetone/magpie/releases/download/v0.1.5538/$asset"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $digest) {
+              throw "Unexpected SHA-256 for $asset"
+          }
+          if ($IsWindows) {
+              $program = Join-Path $releaseRoot 'magpie.exe'
+              Move-Item -LiteralPath $download -Destination $program
+          } else {
+              ditto -x -k $download $releaseRoot
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $bundle = Get-ChildItem -LiteralPath $releaseRoot -Directory -Filter '*.app' -Recurse | Select-Object -First 1
+              $releaseRoot = $bundle.Parent.FullName
+              $program = Join-Path $bundle.FullName 'Contents/MacOS/magpie'
+          }
+          if (!(Test-Path -LiteralPath $program -PathType Leaf)) { throw 'Magpie release executable is missing' }
+          New-Item -ItemType File -Path (Join-Path $releaseRoot '.portable') | Out-Null
+          "FIRST_INSTALL_HOST_DIR=$releaseRoot" >> $env:GITHUB_ENV
+          "FIRST_INSTALL_MAGPIE=$program" >> $env:GITHUB_ENV
+          "MAGPIE_BUN=$((Get-Command bun -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
+      - name: Freeze the candidate and install isolated test drivers
+        shell: pwsh
+        run: |
+          $packed = Join-Path $env:RUNNER_TEMP 'first-install-distribution'
+          $drivers = Join-Path $env:RUNNER_TEMP 'first-install-drivers'
+          New-Item -ItemType Directory -Path $packed,$drivers | Out-Null
+          $metadata = npm pack --json --pack-destination $packed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $packed ($metadata | ConvertFrom-Json).filename
+          tar -xzf $archive -C $packed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --prefix $drivers --no-save --package-lock=false --registry=https://registry.npmjs.org playwright-core@1.57.0 '@openai/codex@0.174.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsMacOS) {
+              node (Join-Path $drivers 'node_modules/playwright-core/cli.js') install webkit
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "FIRST_INSTALL_TOOLS=$drivers" >> $env:GITHUB_ENV
+          "FIRST_INSTALL_ARCHIVE=$archive" >> $env:GITHUB_ENV
+          "MAGPIE_PROBE_PACKAGE_DIR=$(Join-Path $packed 'package')" >> $env:GITHUB_ENV
+      - name: Click the official plugin page and observe both forwarding paths
+        env:
+          FIRST_INSTALL_HOSTED: ${{ runner.environment }}
+        run: node checks/first-install.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: first-install-${{ matrix.os }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/first-install-evidence/
+          if-no-files-found: ignore

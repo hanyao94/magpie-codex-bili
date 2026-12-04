@@ -258,7 +258,7 @@ test('native assets stay in the Magpie page and the signed HTTP panel serves its
 
     const { html } = await loadPage(run.origin);
     assert.doesNotMatch(html, /data-native-only|_magpie\/bridge\.js|native-page\.js/);
-    for (const path of ['/app.js?v=18', '/metrics.js?v=20', '/style.css?v=20']) {
+    for (const path of ['/app.js?v=26', '/metrics.js?v=20', '/style.css?v=20']) {
         assert.ok(html.includes('="' + path + '"'));
         assert.equal((await send(run.origin + path, { headers: {} })).response.statusCode, 200);
     }

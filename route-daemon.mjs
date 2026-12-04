@@ -7,17 +7,16 @@ import { startFixedRouter } from './fixed-router.mjs';
 import { loadDesktopPageSecret } from './panel-key.mjs';
 import { resolvePluginDirectories } from './plugin-paths.mjs';
 import { DESKTOP_PORT } from './proxy-recovery.mjs';
-import { registerProxyRecovery } from './recovery-registration.mjs';
 import { setRouteLogin } from './route-login.mjs';
 import { startRouteService } from './service.mjs';
-import { checkRouteHealth } from './route-config.mjs';
+import { checkRouteHealth, createRouteConfig } from './route-config.mjs';
 
 export async function startIndependentDaemon({
     port = DESKTOP_PORT, routePort = 3489, env = process.env, home = homedir(), platform = process.platform,
     fetcher = globalThis.fetch, magpieOrigin, biliOrigin, health = () => checkRouteHealth(fetcher),
     bili = createBiliClient(fetcher, biliOrigin, { env, home, platform }), pageSecret,
     nativeDirectory = fileURLToPath(new URL('./ui/.runtime/', import.meta.url)), optionsFile,
-    options = {}, startNative, osRecovery = false, onClose,
+    options = {}, startNative, osRecovery = false, prepareProxy, setLogin, onClose,
 } = {}) {
     const { dataDirectory } = resolvePluginDirectories({ env, home, platform });
     const key = pageSecret ?? await loadDesktopPageSecret(dataDirectory, env);
@@ -28,6 +27,33 @@ export async function startIndependentDaemon({
     let retirement;
     let closed = false;
     let pendingOptions = options;
+    let preparing;
+
+    const startProxy = prepareProxy ?? (osRecovery ? async () => {
+        const { ensureCompressionProxy } = await import('./recovery-registration.mjs');
+        return ensureCompressionProxy({ env, home, platform });
+    } : undefined);
+    const login = setLogin ?? (osRecovery ? (enabled) => setRouteLogin(enabled, { env, home, platform }) : undefined);
+
+    function ensureProxy() {
+        if (!preparing) {
+            preparing = Promise.resolve().then(startProxy).finally(() => {
+                preparing = undefined;
+            });
+        }
+        return preparing;
+    }
+
+    async function resumeCompression(next) {
+        if (!startProxy || next.state.status().mode !== 'compression') {
+            return;
+        }
+        const config = createRouteConfig({ env, home, platform, fetcher, fixedPrefix: next.prefix });
+        const routes = await config.status();
+        if (!closed && next.state.status().mode === 'compression' && routes.every(({ mode }) => mode === 'fixed')) {
+            await ensureProxy();
+        }
+    }
 
     async function close() {
         if (closed) {
@@ -65,6 +91,9 @@ export async function startIndependentDaemon({
                 return;
             }
             router = next;
+            void resumeCompression(next).catch(() => {
+                console.error('[codex-bili-magpie-route] Saved compression service could not be resumed');
+            });
         } catch (error) {
             if (routePort === 0) {
                 throw error;
@@ -87,7 +116,7 @@ export async function startIndependentDaemon({
         }
         server = await startRouteService({ port, pageSecret: key, env, platform, home, fetcher, bili, health,
             fixedRouter: () => router, fixedPrefix: router?.prefix ?? 'http://127.0.0.1:' + routePort + '/magpie',
-            acceptOptions: accept, retire: retireWhenIdle, setLogin: osRecovery ? setRouteLogin : undefined });
+            acceptOptions: accept, retire: retireWhenIdle, setLogin: login, prepareProxy: startProxy && ensureProxy });
         if (routePort) {
             await bindRouter();
         }
@@ -97,9 +126,6 @@ export async function startIndependentDaemon({
             optionsFile, request: server.panelRequest, options: pendingOptions, instance: server.panelInstance,
             onError: () => console.error('[codex-bili-magpie-route] Native panel state unavailable'),
         });
-        if (osRecovery) {
-            void registerProxyRecovery(server);
-        }
         return {
             get router() {
                 return router;

@@ -8,14 +8,15 @@ const HOST = '127.0.0.1';
 const PORT = 3488;
 const DESKTOP_ORIGINS = 'http://wails.localhost wails://localhost';
 const TOKEN_HEADER = 'x-codex-route-token';
+const GENERATION_HEADER = 'x-codex-route-generation';
 const INSTANCE_HEADER = 'X-Codex-Route-Instance';
 const TOKEN_PLACEHOLDER = '__ROUTE_PAGE_TOKEN__';
 const VERSION_PLACEHOLDER = '__ROUTE_PANEL_VERSION__';
 const INSTANCE_PLACEHOLDER = '__ROUTE_PANEL_INSTANCE__';
-const SERVICE_ID = 'codex-bili-magpie-route/panel-v25';
+const SERVICE_ID = 'codex-bili-magpie-route/panel-v26';
 const ASSETS = [
     { path: '/launch-url.js?v=1', file: './page/launch-url.js', type: 'text/javascript; charset=utf-8' },
-    { path: '/app.js?v=18', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
+    { path: '/app.js?v=26', file: './ui/app.js', type: 'text/javascript; charset=utf-8' },
     { path: '/metrics.js?v=20', file: './ui/metrics.js', type: 'text/javascript; charset=utf-8' },
     { path: '/style.css?v=20', file: './ui/style.css', type: 'text/css; charset=utf-8' },
 ];
@@ -102,10 +103,10 @@ export async function startRouteService({
     home,
     fetcher = globalThis.fetch,
     bili, fixedRouter, fixedPrefix, health, acceptOptions, retire, setLogin, upstreamController,
-    pageSecret,
+    pageSecret, prepareProxy,
 } = {}) {
     const controller = upstreamController ?? createPanelController({
-        env, platform, home, fetcher, bili, fixedRouter, fixedPrefix, health, pageSecret, setLogin,
+        env, platform, home, fetcher, bili, fixedRouter, fixedPrefix, health, pageSecret, setLogin, prepareProxy,
     });
     const tokens = makePageTokens(pageSecret);
     // A new listener can replace the old one between health checks without changing the version.
@@ -116,7 +117,7 @@ export async function startRouteService({
         .replace(/<script\b[^>]*\bdata-native-only\b[^>]*><\/script>/gi, '')
         .replace(/(src|href)="(?!\/)(app\.js|metrics\.js|style\.css|launch-url\.js)/g, '$1="/$2')
         .replace('href="/style.css"', 'href="/style.css?v=20"')
-        .replace('src="/app.js"', 'src="/app.js?v=18"')
+        .replace('src="/app.js"', 'src="/app.js?v=26"')
         .replace('src="/metrics.js"', 'src="/metrics.js?v=20"')
         .replace(VERSION_PLACEHOLDER, SERVICE_ID)
         .replace(INSTANCE_PLACEHOLDER, instance);
@@ -208,15 +209,17 @@ export async function startRouteService({
 
         const method = isRead ? 'GET' : 'POST';
         if (request.method === 'OPTIONS') {
-            if (request.headers['access-control-request-method'] !== method
-                || request.headers['access-control-request-headers'] !== TOKEN_HEADER) {
+            const requested = String(request.headers['access-control-request-headers'] ?? '')
+                .toLowerCase().split(',').map((header) => header.trim()).sort().join(',');
+            const allowed = requested === TOKEN_HEADER || (action && requested === GENERATION_HEADER + ',' + TOKEN_HEADER);
+            if (request.headers['access-control-request-method'] !== method || !allowed) {
                 sendJson(response, 403, { error: 'forbidden' });
                 return;
             }
 
             response.writeHead(204, {
                 'Access-Control-Allow-Origin': 'null',
-                'Access-Control-Allow-Headers': TOKEN_HEADER,
+                'Access-Control-Allow-Headers': requested,
                 'Access-Control-Allow-Methods': method,
                 Vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
             });
@@ -255,7 +258,14 @@ export async function startRouteService({
                 }
                 body = change.join(',');
             }
-            sendJson(response, 200, await controller.request(path, method, body));
+            const header = request.headers[GENERATION_HEADER];
+            const generation = header === undefined ? undefined : Number(header);
+            if (header !== undefined && (!action || !/^(0|[1-9]\d{0,15})$/.test(header)
+                || !Number.isSafeInteger(generation))) {
+                sendJson(response, 400, { error: 'gateway_generation_invalid' });
+                return;
+            }
+            sendJson(response, 200, await controller.request(path, method, body, generation));
         } catch (error) {
             if (thresholdWrite || path === '/api/savings' || path === '/api/threshold') {
                 if (error.code === 'threshold_busy') {
